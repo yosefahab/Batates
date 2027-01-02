@@ -110,6 +110,22 @@ impl Tray {
         }
     }
 
+    /// Whether the user has the menu open now. [`Tray::show`] would close it.
+    ///
+    /// On macOS the main run loop is in this mode while it follows a menu. On Linux
+    /// the desktop draws the menu, and the app cannot see whether it is open.
+    pub fn is_open(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_app_kit::NSEventTrackingRunLoopMode;
+            let mode = objc2_foundation::NSRunLoop::currentRunLoop().currentMode();
+            // SAFETY: AppKit sets this constant before the app starts.
+            mode.is_some_and(|mode| &*mode == unsafe { NSEventTrackingRunLoopMode })
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     /// The commands picked since the last call.
     pub fn commands(&self) -> impl Iterator<Item = Command> {
         // tray-icon leaves gtk's event loop to the app. Without this the menu

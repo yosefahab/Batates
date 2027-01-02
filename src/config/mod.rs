@@ -204,6 +204,15 @@ impl Setting {
     }
 }
 
+/// The pets to save: those on screen, and those that could not be loaded, so that a
+/// pet comes back once the user has fixed it.
+pub fn pets_to_save<'a>(
+    on_screen: impl Iterator<Item = &'a PetName>,
+    broken: &'a [PetName],
+) -> Setting {
+    Setting::Pets(on_screen.chain(broken).take(MAX_PETS).cloned().collect())
+}
+
 /// Writes one setting to the config file and leaves the rest of the file as it
 /// is. Creates the file if there is none.
 pub fn save(path: &Path, setting: &Setting) -> Result<(), SaveError> {
@@ -384,6 +393,21 @@ mod tests {
             let saved = parse(&save(text)).expect("the saved file is valid");
             assert_eq!(saved.pets, names, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_pet_that_could_not_be_loaded_stays_in_the_file() {
+        let broken = [name("my_cat")];
+        assert_eq!(
+            pets_to_save([name("tato"), name("floyd")].iter(), &broken),
+            Setting::Pets(vec![name("tato"), name("floyd"), name("my_cat")])
+        );
+        let many = vec![name("tato"); MAX_PETS];
+        assert_eq!(
+            pets_to_save(many.iter(), &broken),
+            Setting::Pets(many.clone()),
+            "a longer list would not load"
+        );
     }
 
     #[test]

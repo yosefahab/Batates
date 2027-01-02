@@ -101,8 +101,15 @@ impl Control {
 }
 
 /// Namespaced rather than a path, so it also works as a Windows named pipe.
+///
+/// All users of a computer share these names, so on macOS and Linux the name holds
+/// the user's id. On Windows only one user at a time can run Batates.
 fn socket_name() -> std::io::Result<Name<'static>> {
-    "batates.sock".to_ns_name::<GenericNamespaced>()
+    #[cfg(unix)]
+    let name = format!("batates-{}.sock", rustix::process::getuid());
+    #[cfg(windows)]
+    let name = "batates.sock";
+    name.to_ns_name::<GenericNamespaced>()
 }
 
 /// Asks a running instance to quit. Returns whether there was one.

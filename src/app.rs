@@ -43,6 +43,8 @@ pub struct Paths {
 /// Everything about the running app that does not depend on the platform.
 pub struct App {
     world: World,
+    /// The pets in the config that could not be loaded.
+    broken: Vec<PetName>,
     scale: PetScale,
     click_to_summon: bool,
     wander: bool,
@@ -50,6 +52,8 @@ pub struct App {
     gallery: Gallery,
     pets_folder: Option<FolderWatch>,
     tray: Option<Tray>,
+    /// Whether the tray menu shows something old.
+    menu_outdated: bool,
     control: Control,
     started: Instant,
     last_tick: Instant,
@@ -65,6 +69,7 @@ impl App {
         let now = Instant::now();
         let mut app = Self {
             world,
+            broken: Vec::new(),
             scale: config.scale,
             click_to_summon: config.click_to_summon,
             wander: config.wander,
@@ -72,18 +77,20 @@ impl App {
             pets_folder: FolderWatch::new(&paths.pets),
             paths,
             tray: Tray::new(),
+            menu_outdated: true,
             control: Control::listen(),
             started: now,
             last_tick: now,
         };
         for name in &config.pets {
-            app.add(name);
+            if !app.add(name) {
+                app.broken.push(name.clone());
+            }
         }
         if app.world.names().next().is_none() {
             warn!("no pet could be loaded; using the built-in Tato");
             app.world.add(Arc::new(kind::tato()));
         }
-        app.refresh_menu();
         app
     }
 
@@ -126,13 +133,12 @@ impl App {
         self.world.tick(dt);
 
         self.receive_pets();
-        if self.pets_folder.as_ref().is_some_and(FolderWatch::changed) {
-            self.refresh_menu();
-        }
+        self.menu_outdated |= self.pets_folder.as_ref().is_some_and(FolderWatch::changed);
         let commands: Vec<_> = self.tray.iter().flat_map(Tray::commands).collect();
         for command in commands {
             self.run(command)?;
         }
+        self.refresh_menu();
         for play in self.control.plays() {
             let known = self.world.play(&play.animation);
             play.answer(known);
@@ -184,7 +190,7 @@ impl App {
             },
             Command::Quit => return ControlFlow::Break(()),
         }
-        self.refresh_menu();
+        self.menu_outdated = true;
         ControlFlow::Continue(())
     }
 
@@ -197,16 +203,22 @@ impl App {
                 self.save_pets();
             }
         }
-        if changed {
-            self.refresh_menu();
-        }
+        self.menu_outdated |= changed;
     }
 
-    /// Adds a pet, or warns and skips it if it is broken.
-    fn add(&mut self, name: &PetName) {
+    /// Adds a pet, or warns and skips it if it is broken. Returns whether it was
+    /// added.
+    fn add(&mut self, name: &PetName) -> bool {
         match self.kind(name) {
-            Ok(kind) => self.world.add(kind),
-            Err(error) => warn!("skipped the pet `{name}`: {error}"),
+            Ok(kind) => {
+                self.world.add(kind);
+                self.broken.retain(|broken| broken != name);
+                true
+            }
+            Err(error) => {
+                warn!("skipped the pet `{name}`: {error}");
+                false
+            }
         }
     }
 
@@ -219,7 +231,7 @@ impl App {
     }
 
     fn save_pets(&self) {
-        self.save(&Setting::Pets(self.world.names().cloned().collect()));
+        self.save(&config::pets_to_save(self.world.names(), &self.broken));
     }
 
     fn save(&self, setting: &Setting) {
@@ -228,8 +240,13 @@ impl App {
         }
     }
 
-    fn refresh_menu(&self) {
-        if let Some(tray) = &self.tray {
+    /// Updates an outdated tray menu, but not under the user's pointer.
+    fn refresh_menu(&mut self) {
+        if let Some(tray) = &self.tray
+            && self.menu_outdated
+            && !tray.is_open()
+        {
+            self.menu_outdated = false;
             let switches = Switches {
                 // Wayland hides these clicks.
                 click_to_summon: (!cfg!(target_os = "linux")).then_some(self.click_to_summon),

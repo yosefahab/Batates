@@ -35,6 +35,12 @@ const THROW_SPEED: f32 = 500.0;
 /// The fastest a pet can fly, in drawn pixels per second.
 const MAX_THROW_SPEED: f32 = 1500.0;
 
+/// A pet that is thrown from lower than this above the floor, in drawn pixels,
+/// goes up at least this fast, in drawn pixels per second. Otherwise a flat throw
+/// would end at once.
+const LOW_THROW: f32 = 20.0;
+const LOW_THROW_LIFT: f32 = 150.0;
+
 /// How long before the pet is let go the hand's speed still counts.
 const THROW_MEMORY: Duration = Duration::from_millis(100);
 
@@ -112,8 +118,8 @@ enum Place {
         thrown: bool,
         then: AnimationId,
     },
-    /// In the user's hand, with its feet this far from the pointer.
-    Held { feet_offset: Vec2 },
+    /// In the user's hand.
+    Held,
 }
 
 /// What [`Pet::tick`] needs to know about everything around the pet.
@@ -265,7 +271,7 @@ impl Pet {
         self.meet_pause = self.meet_pause.saturating_sub(dt);
         let floor = screen.floor();
         match self.place {
-            Place::Held { .. } => {}
+            Place::Held => {}
             Place::Falling { then, .. } => {
                 if self.step_fall(dt, screen) {
                     self.place = Place::Floor { walk: None };
@@ -416,6 +422,8 @@ impl Turns {
 struct Press {
     pet: PetId,
     at: Vec2,
+    /// How far the pet's feet are from the pointer while it is held.
+    feet_offset: Vec2,
     /// Where the pet was in the last moments of a drag, oldest first.
     trail: Vec<(Duration, Vec2)>,
     turns: [Turns; 2],
@@ -428,6 +436,7 @@ impl Press {
         Self {
             pet: pet.id,
             at,
+            feet_offset: pet.feet - at,
             trail: Vec::new(),
             turns: pet.feet.to_array().map(Turns::new),
             shaken: false,
@@ -693,7 +702,7 @@ impl World {
             };
             known = true;
             match &mut pet.place {
-                Place::Held { .. } => {}
+                Place::Held => {}
                 Place::Falling { then, .. } => *then = animation,
                 Place::Floor { .. } | Place::Air { .. } => {
                     pet.enter(animation, &self.screen, &mut self.rng);
@@ -775,16 +784,14 @@ impl World {
         };
         let zoom = self.screen.zoom() as f32;
         let from = pet.feet.x;
-        if let Place::Held { feet_offset } = pet.place {
-            pet.feet = to + feet_offset;
-        } else if to.distance(press.at) >= DRAG_DISTANCE * zoom {
-            let feet_offset = pet.feet - press.at;
-            pet.place = Place::Held { feet_offset };
-            pet.feet = to + feet_offset;
+        if pet.place != Place::Held {
+            if to.distance(press.at) < DRAG_DISTANCE * zoom {
+                return;
+            }
+            pet.place = Place::Held;
             pet.play(pet.kind.behaviour.reactions.drag, &mut self.rng);
-        } else {
-            return;
         }
+        pet.feet = to + press.feet_offset;
 
         let facing = if pet.feet.x < from {
             Facing::Left
@@ -817,11 +824,13 @@ impl World {
             return;
         };
         match self.pets[index].place {
-            Place::Held { .. } => {
+            Place::Held => {
                 let pet = &mut self.pets[index];
+                let floor = self.screen.floor();
                 pet.feet.x = self.screen.clamp_x(pet.feet.x);
+                pet.feet.y = pet.feet.y.min(floor);
                 let zoom = self.screen.zoom() as f32;
-                let high = self.screen.floor() - pet.feet.y > CRASH_HEIGHT * zoom;
+                let high = floor - pet.feet.y > CRASH_HEIGHT * zoom;
                 let velocity = press.velocity(now);
                 let fast = velocity.length() >= THROW_SPEED * zoom;
                 let on = &pet.kind.behaviour.reactions;
@@ -835,7 +844,10 @@ impl World {
                 };
                 let landing = landing.unwrap_or(on.drop);
                 if let Some(flight) = flight {
-                    let velocity = velocity.clamp_length_max(MAX_THROW_SPEED * zoom);
+                    let mut velocity = velocity.clamp_length_max(MAX_THROW_SPEED * zoom);
+                    if floor - pet.feet.y < LOW_THROW * zoom {
+                        velocity.y = velocity.y.min(-LOW_THROW_LIFT * zoom);
+                    }
                     pet.throw(flight, velocity, landing, &mut self.rng);
                 } else {
                     pet.fall(landing, &mut self.rng);
@@ -1171,6 +1183,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pet_that_moves_on_is_held_where_it_was_grabbed() {
+        let mut world = world(&[500.0]);
+        stroll(&mut world, 0, 1_500.0);
+        world.press(body(500.0));
+        for _ in 0..10 {
+            world.tick(TICK);
+        }
+        assert!(world.pets[0].feet.x > 505.0, "it walks on until the drag");
+        world.drag(body(500.0) + Vec2::new(100.0, -200.0), Duration::ZERO);
+        assert_eq!(world.pets[0].feet, Vec2::new(600.0, 800.0));
+    }
+
+    #[test]
     fn a_pet_dropped_outside_the_screen_comes_back() {
         let mut world = world(&[500.0]);
         world.press(body(500.0));
@@ -1296,7 +1321,7 @@ mod tests {
         for steps in [slow, stopped] {
             for side in [1.0, -1.0] {
                 let world = swing(steps.iter().map(|step| side * step));
-                assert!(matches!(world.pets[0].place, Place::Held { .. }));
+                assert!(matches!(world.pets[0].place, Place::Held));
             }
         }
     }
@@ -1308,7 +1333,7 @@ mod tests {
         for x in [1_910.0, 1_930.0, 1_990.0] {
             world.drag(body(x), Duration::from_secs(1));
         }
-        assert!(matches!(world.pets[0].place, Place::Held { .. }));
+        assert!(matches!(world.pets[0].place, Place::Held));
     }
 
     /// Drags a pet by `step` every 8 ms, 20 times, and lets go `wait` later.
@@ -1349,6 +1374,29 @@ mod tests {
             assert!(bounces >= 2, "it bounced {bounces} times");
             assert!((world.pets[0].feet.x - start.x) * side > 300.0);
             assert_eq!(animations(&world), [SLAM]);
+        }
+    }
+
+    #[test]
+    fn a_throw_from_the_floor_or_below_it_flies() {
+        for below in [0.0, 60.0] {
+            for step in [Vec2::new(0.0, -8.0), Vec2::new(8.0, 0.0)] {
+                let mut world = world(&[1_000.0]);
+                let end = body(1_000.0) + Vec2::Y * below;
+                world.press(body(1_000.0));
+                for i in 0..=20 {
+                    let now = Duration::from_millis(8 * i);
+                    world.drag(end - step * (20 - i) as f32, now);
+                }
+                world.release(Duration::from_millis(160));
+                let start = world.pets[0].feet;
+                assert_eq!(start.y, 1_000.0);
+                for _ in 0..5 {
+                    world.tick(TICK);
+                }
+                assert_eq!(animations(&world), [FLY], "{below} {step}");
+                assert!(world.pets[0].feet.y < start.y);
+            }
         }
     }
 
