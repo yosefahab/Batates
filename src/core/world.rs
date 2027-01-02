@@ -15,6 +15,19 @@ use super::screen::Screen;
 /// How far the pointer moves before a press becomes a drag, in drawn pixels.
 const DRAG_DISTANCE: f32 = 3.0;
 
+/// From how high a drop hurts, in drawn pixels. It is twice the canvas.
+const CRASH_HEIGHT: f32 = 2.0 * CANVAS as f32;
+
+/// How fast a held pet must move to slam into the edge, in drawn pixels per second.
+const SLAM_SPEED: f32 = 1000.0;
+
+/// How long before the edge that speed still counts. People slow down for the edge.
+const SLAM_MEMORY: Duration = Duration::from_millis(150);
+
+/// The shortest time to measure a speed over. The system can report several moves
+/// at once.
+const SLAM_SAMPLE: Duration = Duration::from_millis(20);
+
 /// How long a pet passes others by after it met one.
 const MEET_PAUSE: Duration = Duration::from_secs(60);
 
@@ -255,10 +268,39 @@ impl Pet {
 }
 
 /// A press on a pet that has not ended yet.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Press {
     pet: PetId,
     at: Vec2,
+    /// Where the pet was in the last moments of a drag, oldest first.
+    trail: Vec<(Duration, f32)>,
+}
+
+impl Press {
+    /// Notes that the pet is at `x` now. Returns whether it just passed `edge` after
+    /// it moved there at `speed` pixels per second or faster.
+    fn slams(&mut self, x: f32, now: Duration, edge: f32, speed: f32) -> bool {
+        self.trail
+            .retain(|(at, _)| now.saturating_sub(*at) <= SLAM_MEMORY);
+        let last = self.trail.last().map(|(_, x)| *x);
+        self.trail.push((now, x));
+        let passed = last.is_some_and(|last| (last < edge) != (x < edge));
+        passed
+            && self.trail.iter().enumerate().any(|(i, (from, start))| {
+                self.trail[i..].iter().any(|(to, end)| {
+                    let time = to.saturating_sub(*from);
+                    let towards = (end - start) * (x - start).signum();
+                    time >= SLAM_SAMPLE && towards >= speed * time.as_secs_f32()
+                })
+            })
+    }
+}
+
+/// What a click was on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Pet(PetId),
+    Elsewhere,
 }
 
 /// Every pet on screen. Later pets are drawn over earlier ones.
@@ -268,12 +310,12 @@ pub struct World {
     pets: Vec<Pet>,
     next_id: u64,
     rng: PetRng,
-    /// Two clicks on one pet closer together than this are a double click.
+    /// Two clicks on one target closer together than this are a double click.
     double_click: Duration,
     /// Whether pets go anywhere by themselves.
     wander: bool,
     press: Option<Press>,
-    last_click: Option<(PetId, Duration)>,
+    last_click: Option<(Target, Duration)>,
 }
 
 impl World {
@@ -445,22 +487,48 @@ impl World {
             .pets
             .iter()
             .rfind(|pet| pet.sprite(&self.screen).covers(point))
-            .map(|pet| Press { pet: pet.id, at });
+            .map(|pet| Press {
+                pet: pet.id,
+                at,
+                trail: Vec::new(),
+            });
     }
 
-    /// The pointer moved to `to` while it was down.
-    pub fn drag(&mut self, to: Vec2) {
-        let Some(press) = self.press else { return };
+    /// The pointer moved to `to` while it was down. `now` is the time since the app
+    /// started.
+    pub fn drag(&mut self, to: Vec2, now: Duration) {
+        let Some(press) = &mut self.press else { return };
         let Some(pet) = self.pets.iter_mut().find(|pet| pet.id == press.pet) else {
             return;
         };
+        let zoom = self.screen.zoom() as f32;
+        let from = pet.feet.x;
         if let Place::Held { feet_offset } = pet.place {
             pet.feet = to + feet_offset;
-        } else if to.distance(press.at) >= DRAG_DISTANCE * self.screen.zoom() as f32 {
+        } else if to.distance(press.at) >= DRAG_DISTANCE * zoom {
             let feet_offset = pet.feet - press.at;
             pet.place = Place::Held { feet_offset };
             pet.feet = to + feet_offset;
             pet.play(pet.kind.behaviour.reactions.drag, &mut self.rng);
+        } else {
+            return;
+        }
+
+        let facing = if pet.feet.x < from {
+            Facing::Left
+        } else {
+            Facing::Right
+        };
+        let edge = {
+            let drawing = pet.kind.strip(pet.brain.animation);
+            self.screen.edge_x(facing, drawing.reach())
+        };
+        let hard = press.slams(pet.feet.x, now, edge, SLAM_SPEED * zoom);
+        if let Some(slam) = pet.kind.behaviour.reactions.slam.filter(|_| hard) {
+            pet.facing = facing;
+            pet.feet.x = edge;
+            pet.fall(slam, &mut self.rng);
+            self.press = None;
         }
     }
 
@@ -469,20 +537,23 @@ impl World {
         let Some(press) = self.press.take() else {
             return;
         };
-        let Some(pet) = self.pets.iter_mut().find(|pet| pet.id == press.pet) else {
+        let Some(index) = self.pets.iter().position(|pet| pet.id == press.pet) else {
             return;
         };
-        match pet.place {
+        match self.pets[index].place {
             Place::Held { .. } => {
+                let pet = &mut self.pets[index];
                 pet.feet.x = self.screen.clamp_x(pet.feet.x);
-                pet.fall(pet.kind.behaviour.reactions.drop, &mut self.rng);
+                let height = self.screen.floor() - pet.feet.y;
+                let on = &pet.kind.behaviour.reactions;
+                let high = height > CRASH_HEIGHT * self.screen.zoom() as f32;
+                let landing = on.crash.filter(|_| high).unwrap_or(on.drop);
+                pet.fall(landing, &mut self.rng);
             }
             Place::Falling { .. } => {}
             Place::Floor { .. } | Place::Air { .. } => {
-                let double = self.last_click.is_some_and(|(id, at)| {
-                    id == pet.id && now.saturating_sub(at) < self.double_click
-                });
-                self.last_click = (!double).then_some((pet.id, now));
+                let double = self.is_double_click(Target::Pet(press.pet), now);
+                let pet = &mut self.pets[index];
                 let on = &pet.kind.behaviour.reactions;
                 let reaction = if double { on.double_click } else { on.click };
                 if let Some(animation) = reaction {
@@ -492,13 +563,29 @@ impl World {
         }
     }
 
-    /// Calls the nearest free pet that answers a summon to `x`.
-    pub fn summon(&mut self, x: f32) {
+    /// Notes a click, and returns whether it is the second one of a double click.
+    fn is_double_click(&mut self, target: Target, now: Duration) -> bool {
+        let double = self
+            .last_click
+            .is_some_and(|(last, at)| last == target && now.saturating_sub(at) < self.double_click);
+        self.last_click = (!double).then_some((target, now));
+        double
+    }
+
+    /// Calls the nearest free pet that answers a summon to `x`, for a click at
+    /// `now`. The first click of a double click calls it, and the second one
+    /// hurries it. `now` is the time since the app started.
+    pub fn summon(&mut self, x: f32, now: Duration) {
+        let double = self.is_double_click(Target::Elsewhere, now);
         let nearest = self
             .pets
             .iter_mut()
             .filter(|pet| matches!(pet.place, Place::Floor { .. }))
-            .filter_map(|pet| Some((pet.kind.behaviour.reactions.summon?, pet)))
+            .filter_map(|pet| {
+                let on = &pet.kind.behaviour.reactions;
+                let hurry = on.double_summon.filter(|_| double);
+                Some((hurry.or(on.summon)?, pet))
+            })
             .min_by(|(_, a), (_, b)| (a.feet.x - x).abs().total_cmp(&(b.feet.x - x).abs()));
         if let Some((walk, pet)) = nearest {
             pet.enter(walk, &self.screen, &mut self.rng);
@@ -536,6 +623,8 @@ mod tests {
     /// Like [`IDLE`], but a walk follows it.
     const WAIT: AnimationId = AnimationId(9);
     const GREET: AnimationId = AnimationId(10);
+    const CRASH: AnimationId = AnimationId(11);
+    const SLAM: AnimationId = AnimationId(12);
     const TICK: Duration = Duration::from_millis(33);
 
     /// A drawing that fills the canvas up to `reach` pixels in front of its middle.
@@ -586,6 +675,8 @@ mod tests {
             (in_air(Ending::Played, BONK), strip(48)),
             (animation(idle, WALK), strip(48)),
             (animation(Ending::Played, WAIT), strip(24)),
+            (animation(Ending::Played, WAIT), strip(48)),
+            (animation(Ending::Played, WAIT), strip(48)),
         ];
         let (animations, strips) = animations.into_iter().unzip();
         let reactions = Reactions {
@@ -594,7 +685,10 @@ mod tests {
             drop: IDLE,
             click: Some(WAVE),
             double_click: Some(HOP),
+            crash: Some(CRASH),
+            slam: Some(SLAM),
             summon: Some(WALK),
+            double_summon: Some(RUN),
             meet: Some(GREET),
         };
         Arc::new(PetKind {
@@ -688,7 +782,7 @@ mod tests {
     fn a_slow_press_is_still_a_click() {
         let mut world = world(&[500.0]);
         world.press(body(500.0));
-        world.drag(body(501.0));
+        world.drag(body(501.0), Duration::ZERO);
         for _ in 0..100 {
             world.tick(TICK);
         }
@@ -718,10 +812,10 @@ mod tests {
     fn a_drag_keeps_the_grabbed_point_under_the_pointer() {
         let mut world = world(&[500.0]);
         world.press(Vec2::new(520.0, 930.0));
-        world.drag(Vec2::new(620.0, 430.0));
+        world.drag(Vec2::new(620.0, 430.0), Duration::ZERO);
         assert_eq!(world.pets[0].feet, Vec2::new(600.0, 500.0));
         assert_eq!(animations(&world), [HELD]);
-        world.drag(Vec2::new(621.0, 431.0));
+        world.drag(Vec2::new(621.0, 431.0), Duration::ZERO);
         assert_eq!(world.pets[0].feet, Vec2::new(601.0, 501.0));
     }
 
@@ -729,7 +823,7 @@ mod tests {
     fn a_dropped_pet_falls_and_lands() {
         let mut world = world(&[500.0]);
         world.press(body(500.0));
-        world.drag(Vec2::new(500.0, 300.0));
+        world.drag(Vec2::new(500.0, 800.0), Duration::ZERO);
         world.release(Duration::from_secs(1));
         world.tick(TICK);
         assert_eq!(animations(&world), [HELD], "it falls in its drag animation");
@@ -744,12 +838,12 @@ mod tests {
     fn a_falling_pet_can_be_caught() {
         let mut world = world(&[500.0]);
         world.press(body(500.0));
-        world.drag(Vec2::new(500.0, 300.0));
+        world.drag(Vec2::new(500.0, 300.0), Duration::ZERO);
         world.release(Duration::from_secs(1));
         world.tick(TICK);
         let feet = world.pets[0].feet;
         world.press(feet - Vec2::Y * 40.0);
-        world.drag(feet - Vec2::Y * 140.0);
+        world.drag(feet - Vec2::Y * 140.0, Duration::ZERO);
         assert_eq!(world.pets[0].feet, feet - Vec2::Y * 100.0);
     }
 
@@ -757,7 +851,7 @@ mod tests {
     fn a_pet_dropped_outside_the_screen_comes_back() {
         let mut world = world(&[500.0]);
         world.press(body(500.0));
-        world.drag(Vec2::new(-900.0, 5_000.0));
+        world.drag(Vec2::new(-900.0, 5_000.0), Duration::ZERO);
         world.release(Duration::from_secs(1));
         world.tick(TICK);
         assert_eq!(world.pets[0].feet, Vec2::new(48.0, 1000.0));
@@ -779,7 +873,7 @@ mod tests {
     #[test]
     fn the_nearest_pet_answers_a_summon() {
         let mut world = world(&[500.0, 1000.0]);
-        world.summon(800.0);
+        world.summon(800.0, Duration::from_secs(1));
         assert_eq!(animations(&world), [IDLE, WALK]);
         world.tick(TICK);
         assert_eq!(world.pets[1].facing, Facing::Left);
@@ -791,12 +885,107 @@ mod tests {
     }
 
     #[test]
+    fn a_double_click_elsewhere_hurries_the_pet() {
+        let mut world = world(&[500.0]);
+        world.summon(800.0, Duration::from_millis(1_000));
+        assert_eq!(animations(&world), [WALK]);
+        world.tick(TICK);
+        world.summon(800.0, Duration::from_millis(1_200));
+        assert_eq!(animations(&world), [RUN]);
+        tick_until(&mut world, 0, BONK);
+        assert_eq!(world.pets[0].feet.x, 800.0, "it runs to the click");
+        world.summon(600.0, Duration::from_millis(1_300));
+        assert_eq!(animations(&world), [WALK], "a third click starts over");
+    }
+
+    #[test]
+    fn a_click_elsewhere_and_one_on_a_pet_are_two_single_clicks() {
+        let mut world = world(&[500.0]);
+        world.summon(800.0, Duration::from_millis(100));
+        click(&mut world, 500.0, 200);
+        assert_eq!(animations(&world), [WAVE]);
+    }
+
+    #[test]
     fn a_held_pet_ignores_a_summon() {
         let mut world = world(&[500.0]);
         world.press(body(500.0));
-        world.drag(Vec2::new(500.0, 300.0));
-        world.summon(900.0);
+        world.drag(Vec2::new(500.0, 300.0), Duration::ZERO);
+        world.summon(900.0, Duration::from_secs(1));
         assert_eq!(animations(&world), [HELD]);
+    }
+
+    /// Lets go of a pet whose feet are this far above the floor, and returns what it
+    /// does when it lands.
+    fn landing(height: f32) -> AnimationId {
+        let mut world = world(&[500.0]);
+        world.press(body(500.0));
+        world.drag(body(500.0) - Vec2::new(0.0, height), Duration::ZERO);
+        world.release(Duration::from_secs(1));
+        while world.pets[0].brain.animation == HELD {
+            world.tick(TICK);
+        }
+        world.pets[0].brain.animation
+    }
+
+    #[test]
+    fn only_a_drop_from_high_up_is_a_crash() {
+        assert_eq!(landing(100.0), IDLE);
+        assert_eq!(landing(CRASH_HEIGHT + 1.0), CRASH);
+    }
+
+    /// Drags a pet from the middle of the screen towards an edge, by these steps
+    /// every 8 ms, until the pointer is at the edge.
+    fn swing(steps: impl Iterator<Item = f32>) -> World {
+        let mut world = world(&[1_000.0]);
+        let mut x = 1_000.0;
+        world.press(body(x));
+        for (step, now) in steps.zip((0..).map(|i| Duration::from_millis(8 * i))) {
+            x = (x + step).clamp(0.0, 1_999.0);
+            world.drag(body(x), now);
+        }
+        world
+    }
+
+    #[test]
+    fn a_fast_swing_into_the_edge_is_a_slam() {
+        let steady = vec![12.0; 100];
+        // It slows down from 1500 to 300 pixels per second just before the edge.
+        let braking = [vec![12.0; 78], vec![2.4; 60]].concat();
+        for steps in [steady, braking] {
+            for (side, x, facing) in [(1.0, 1_952.0, Facing::Right), (-1.0, 48.0, Facing::Left)] {
+                let mut world = swing(steps.iter().map(|step| side * step));
+                // It fell out of the hand, so the pointer does nothing any more.
+                world.drag(body(1_000.0), Duration::from_secs(2));
+                world.release(Duration::from_secs(2));
+                tick_until(&mut world, 0, SLAM);
+                assert_eq!(world.pets[0].feet, Vec2::new(x, 1_000.0));
+                assert_eq!(world.pets[0].facing, facing);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_drag_to_the_edge_keeps_the_pet_in_hand() {
+        // 750 pixels per second, and a fast swing that stops for a while first.
+        let slow = vec![6.0; 200];
+        let stopped = [vec![12.0; 75], vec![0.0; 25], vec![2.4; 60]].concat();
+        for steps in [slow, stopped] {
+            for side in [1.0, -1.0] {
+                let world = swing(steps.iter().map(|step| side * step));
+                assert!(matches!(world.pets[0].place, Place::Held { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn moves_that_are_reported_at_once_are_not_fast() {
+        let mut world = world(&[1_900.0]);
+        world.press(body(1_900.0));
+        for x in [1_910.0, 1_930.0, 1_990.0] {
+            world.drag(body(x), Duration::from_secs(1));
+        }
+        assert!(matches!(world.pets[0].place, Place::Held { .. }));
     }
 
     #[test]
@@ -804,7 +993,7 @@ mod tests {
         let mut world = world(&[500.0]);
         world.press(body(500.0));
         world.remove(&PetName::new("pet").expect("the name is valid"));
-        world.drag(Vec2::new(500.0, 300.0));
+        world.drag(Vec2::new(500.0, 300.0), Duration::ZERO);
         world.release(Duration::from_secs(1));
         assert!(world.sprites().is_empty());
     }
@@ -895,7 +1084,7 @@ mod tests {
             world.tick(TICK);
         }
         assert_eq!(world.pets[0].feet.x, x, "its walk ends at once");
-        world.summon(900.0);
+        world.summon(900.0, Duration::from_secs(1));
         for _ in 0..200 {
             world.tick(TICK);
         }
@@ -952,7 +1141,7 @@ mod tests {
         assert_eq!(animations(&world), [IDLE, IDLE], "nothing follows its idle");
 
         start(&mut world, 1, WAIT);
-        world.summon(1_600.0);
+        world.summon(1_600.0, Duration::from_secs(1));
         world.pets[0].feet.x = 500.0;
         start(&mut world, 0, WALK);
         world.pets[0].place = Place::Floor {

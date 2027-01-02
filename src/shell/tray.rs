@@ -8,6 +8,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use crate::config::MAX_PETS;
 use crate::core::kind::PetName;
 use crate::kind::{LoadError, decode_png};
+use crate::shell::gallery::{Download, Gallery, Shelf};
 
 /// Something the user picked in the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +18,10 @@ pub enum Command {
     ClickToSummon(bool),
     Wander(bool),
     StartAtLogin(bool),
+    /// Get the list of shared pets.
+    OpenGallery,
+    /// Get a shared pet.
+    Download(PetName),
     NewPet,
     OpenPetsFolder,
     Quit,
@@ -31,6 +36,8 @@ impl Command {
             Self::ClickToSummon(on) => format!("click/{on}"),
             Self::Wander(on) => format!("wander/{on}"),
             Self::StartAtLogin(on) => format!("login/{on}"),
+            Self::OpenGallery => "gallery".to_string(),
+            Self::Download(name) => format!("download/{name}"),
             Self::NewPet => "new".to_string(),
             Self::OpenPetsFolder => "folder".to_string(),
             Self::Quit => "quit".to_string(),
@@ -44,9 +51,15 @@ impl Command {
             Some(("click", on)) => on.parse().ok().map(Self::ClickToSummon),
             Some(("wander", on)) => on.parse().ok().map(Self::Wander),
             Some(("login", on)) => on.parse().ok().map(Self::StartAtLogin),
-            _ => [Self::NewPet, Self::OpenPetsFolder, Self::Quit]
-                .into_iter()
-                .find(|command| command.id() == id),
+            Some(("download", name)) => PetName::new(name).map(Self::Download),
+            _ => [
+                Self::OpenGallery,
+                Self::NewPet,
+                Self::OpenPetsFolder,
+                Self::Quit,
+            ]
+            .into_iter()
+            .find(|command| command.id() == id),
         }
     }
 }
@@ -88,9 +101,10 @@ impl Tray {
         &self,
         available: &[(PetName, Result<Vec<String>, LoadError>)],
         on_screen: impl Iterator<Item = &'a PetName>,
+        gallery: &Gallery,
         switches: Switches,
     ) {
-        match menu(available, on_screen, switches) {
+        match menu(available, on_screen, gallery, switches) {
             Ok(menu) => self.0.set_menu(Some(Box::new(menu))),
             Err(error) => warn!("could not build the tray menu: {error}"),
         }
@@ -114,6 +128,7 @@ impl Tray {
 fn menu<'a>(
     available: &[(PetName, Result<Vec<String>, LoadError>)],
     on_screen: impl Iterator<Item = &'a PetName>,
+    gallery: &Gallery,
     switches: Switches,
 ) -> Result<Menu, tray_icon::menu::Error> {
     let mut counts = BTreeMap::<&PetName, usize>::new();
@@ -122,7 +137,7 @@ fn menu<'a>(
     }
     let total: usize = counts.values().sum();
 
-    let add = Submenu::new("Add pet", total < MAX_PETS);
+    let add = Submenu::new("Add pet", true);
     for (name, result) in available {
         add.append(&match result {
             Ok(unused) => {
@@ -131,11 +146,19 @@ fn menu<'a>(
                     [file] => format!("{name} ({file} is not used)"),
                     files => format!("{name} ({} are not used)", files.join(", ")),
                 };
-                item(&text, &Command::Add(name.clone()))
+                let id = Command::Add(name.clone()).id();
+                MenuItem::with_id(id, label(&text), total < MAX_PETS, None)
             }
-            Err(error) => MenuItem::new(label(&format!("{name}: {error}")), false, None),
+            Err(error) => note(&format!("{name}: {error}")),
         })?;
     }
+
+    add.append_items(&[
+        &PredefinedMenuItem::separator(),
+        &more_pets(available, gallery)?,
+        &item("Create your own pet", &Command::NewPet),
+        &item("Open pets folder", &Command::OpenPetsFolder),
+    ])?;
 
     // The last pet stays, because a config must name at least one.
     let remove = Submenu::new("Remove pet", total > 1);
@@ -152,11 +175,11 @@ fn menu<'a>(
     let wander = Some(switches.wander);
     for (text, on, command) in [
         (
-            "Come when I click",
-            click,
-            Command::ClickToSummon as fn(bool) -> Command,
+            "Walk around",
+            wander,
+            Command::Wander as fn(bool) -> Command,
         ),
-        ("Walk around", wander, Command::Wander),
+        ("Follow my clicks", click, Command::ClickToSummon),
         (
             "Start at login",
             switches.start_at_login,
@@ -170,12 +193,46 @@ fn menu<'a>(
     }
     menu.append_items(&[
         &PredefinedMenuItem::separator(),
-        &item("Make a new pet", &Command::NewPet),
-        &item("Open pets folder", &Command::OpenPetsFolder),
-        &PredefinedMenuItem::separator(),
         &item("Quit Batates", &Command::Quit),
     ])?;
     Ok(menu)
+}
+
+/// The shared pets that the user does not have yet. The list loads when the user
+/// asks for it, because that is what takes the app online.
+fn more_pets(
+    available: &[(PetName, Result<Vec<String>, LoadError>)],
+    gallery: &Gallery,
+) -> Result<Submenu, tray_icon::menu::Error> {
+    let more = Submenu::new("Get more pets", true);
+    let shelf = gallery.shelf();
+    if let Shelf::Failed(error) = shelf {
+        more.append(&note(&format!("Could not load the list: {error}")))?;
+    }
+    for (name, author, download) in gallery.pets() {
+        if available.iter().any(|(have, _)| have == name) {
+            continue;
+        }
+        let title = match download {
+            Some(Download::Failed(error)) => format!("{name}, by {author}: {error}"),
+            _ => format!("{name}, by {author}"),
+        };
+        let id = Command::Download(name.clone()).id();
+        let idle = !matches!(download, Some(Download::Running));
+        more.append(&MenuItem::with_id(id, label(&title), idle, None))?;
+    }
+    if !more.items().is_empty() {
+        more.append(&PredefinedMenuItem::separator())?;
+    }
+    let idle = !matches!(shelf, Shelf::Loading);
+    let id = Command::OpenGallery.id();
+    more.append(&MenuItem::with_id(id, "Refresh list", idle, None))?;
+    Ok(more)
+}
+
+/// Text that cannot be picked.
+fn note(text: &str) -> MenuItem {
+    MenuItem::new(label(text), false, None)
 }
 
 fn item(text: &str, command: &Command) -> MenuItem {
@@ -203,7 +260,9 @@ mod tests {
         let name = PetName::new("My Cat 2").expect("the name is valid");
         for command in [
             Command::Add(name.clone()),
-            Command::Remove(name),
+            Command::Remove(name.clone()),
+            Command::Download(name),
+            Command::OpenGallery,
             Command::ClickToSummon(true),
             Command::Wander(false),
             Command::StartAtLogin(true),

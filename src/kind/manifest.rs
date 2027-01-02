@@ -4,6 +4,7 @@
 //! [`Behaviour`]. Nothing behind it has to check a pet again.
 
 use serde::Deserialize;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ pub enum ManifestError {
 pub enum AnimationFault {
     #[error("a name can only use lowercase letters, digits and `_`")]
     Name,
+    #[error("image `{0}`: a name can only use lowercase letters, digits and `_`")]
+    Image(String),
     #[error("fps must be from 1 to {}, got {fps}", Fps::MAX)]
     Fps { fps: u32 },
     #[error("use only one of `duration`, `once`, `speed` and `rise`")]
@@ -73,7 +76,7 @@ pub enum AnimationFault {
     NextIsDrag(String),
     #[error(
         "this is the drag animation, which lasts until the pet is dropped, \
-         so it can only use `fps`"
+         so it can only use `fps` and `image`"
     )]
     DragEnds,
 }
@@ -95,6 +98,7 @@ pub enum EventFault {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPet {
+    author: Option<String>,
     fps: Option<u32>,
     animations: BTreeMap<String, RawAnimation>,
     on: RawReactions,
@@ -103,6 +107,7 @@ struct RawPet {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAnimation {
+    image: Option<String>,
     fps: Option<u32>,
     duration: Option<(f32, f32)>,
     #[serde(default)]
@@ -127,26 +132,31 @@ struct RawReactions {
     start: String,
     drag: String,
     drop: Option<String>,
+    crash: Option<String>,
+    slam: Option<String>,
     click: Option<String>,
     double_click: Option<String>,
     summon: Option<String>,
+    double_summon: Option<String>,
     meet: Option<String>,
 }
 
 /// What [`parse`] makes of a valid file.
 #[derive(Debug)]
 pub struct Parsed {
+    pub author: Option<String>,
     pub behaviour: Behaviour,
-    /// In the order of [`Behaviour::animations`].
+    /// In the order of [`Behaviour::animations`]. Animations with the same image
+    /// share one strip.
     pub strips: Vec<Arc<Strip>>,
-    /// The names of the animations that something can start.
+    /// The names of the images of the animations that something can start.
     pub used: BTreeSet<String>,
 }
 
 /// Validates the text of a `pet.toml`.
 ///
-/// `load_strip` finds the pictures of an animation by its name. It is only
-/// called with names that are safe to use as a file name.
+/// `load_strip` finds an image by its name. It is called once for each image, and
+/// only with names that are safe to use as a file name.
 pub fn parse<E: From<ManifestError>>(
     text: &str,
     mut load_strip: impl FnMut(&str) -> Result<Strip, E>,
@@ -164,6 +174,7 @@ pub fn parse<E: From<ManifestError>>(
     let reactions = names.reactions(&raw.on)?;
     let mut animations = Vec::with_capacity(raw.animations.len());
     let mut strips = Vec::with_capacity(raw.animations.len());
+    let mut images = BTreeMap::<&str, Arc<Strip>>::new();
     for (name, animation) in &raw.animations {
         let (fps, exit) = names.rules(name, animation, default_fps).map_err(|fault| {
             ManifestError::Animation {
@@ -171,24 +182,45 @@ pub fn parse<E: From<ManifestError>>(
                 fault,
             }
         })?;
-        let strip = load_strip(name)?;
+        let strip = match images.entry(image(name, animation)) {
+            Entry::Occupied(loaded) => loaded.get().clone(),
+            Entry::Vacant(free) => {
+                let strip = load_strip(free.key())?;
+                free.insert(Arc::new(strip)).clone()
+            }
+        };
         animations.push(Animation {
             frames: strip.frames(),
             fps,
             airborne: animation.air || animation.rise.is_some(),
             exit,
         });
-        strips.push(Arc::new(strip));
+        strips.push(strip);
     }
 
     let behaviour = Behaviour::new(animations, reactions);
-    let names = raw.animations.into_keys().zip(behaviour.used());
-    let used = names.filter_map(|(name, used)| used.then_some(name));
+    let images = raw.animations.iter().zip(behaviour.used());
+    let used = images
+        .filter(|(_, used)| *used)
+        .map(|((name, animation), _)| image(name, animation).to_string());
     Ok(Parsed {
+        author: raw.author,
         used: used.collect(),
         behaviour,
         strips,
     })
+}
+
+/// The name of the image that an animation shows.
+fn image<'a>(name: &'a str, animation: &'a RawAnimation) -> &'a str {
+    animation.image.as_deref().unwrap_or(name)
+}
+
+/// Whether an image or a shared pet can have this name. It is safe as a file name
+/// on every system, and in a URL.
+pub fn is_file_name(name: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    !name.is_empty() && name.chars().all(allowed)
 }
 
 fn fps(fps: u32) -> Option<Fps> {
@@ -221,7 +253,8 @@ impl Names<'_> {
             if name == self.drag && event != "drag" {
                 return Err(error(EventFault::IsDrag));
             }
-            if event == "summon" && self.animations[name].speed.is_none() {
+            if matches!(event, "summon" | "double_summon") && self.animations[name].speed.is_none()
+            {
                 return Err(error(EventFault::NotAWalk));
             }
             let animation = &self.animations[name];
@@ -239,9 +272,12 @@ impl Names<'_> {
             start,
             drag: resolve("drag", &on.drag)?,
             drop: optional("drop", &on.drop)?.unwrap_or(start),
+            crash: optional("crash", &on.crash)?,
+            slam: optional("slam", &on.slam)?,
             click: optional("click", &on.click)?,
             double_click: optional("double_click", &on.double_click)?,
             summon: optional("summon", &on.summon)?,
+            double_summon: optional("double_summon", &on.double_summon)?,
             meet: optional("meet", &on.meet)?,
         })
     }
@@ -253,9 +289,11 @@ impl Names<'_> {
         raw: &RawAnimation,
         default_fps: u32,
     ) -> Result<(Fps, Exit), AnimationFault> {
-        let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if name.is_empty() || !name.chars().all(allowed) {
+        if !is_file_name(name) {
             return Err(AnimationFault::Name);
+        }
+        if let Some(image) = raw.image.as_ref().filter(|image| !is_file_name(image)) {
+            return Err(AnimationFault::Image(image.clone()));
         }
         let rate = raw.fps.unwrap_or(default_fps);
         let fps = fps(rate).ok_or(AnimationFault::Fps { fps: rate })?;
@@ -292,6 +330,7 @@ impl Names<'_> {
 fn release(raw: &RawAnimation) -> Result<Exit, AnimationFault> {
     match raw {
         RawAnimation {
+            image: _,
             fps: _,
             duration: None,
             once: false,
@@ -367,15 +406,18 @@ mod tests {
         drag = "panic"
     "#;
 
-    /// Every animation has as many frames as its name has letters.
     fn parse_text(text: &str) -> Result<Behaviour, ManifestError> {
-        let parsed = parse(text, |name| {
+        parse_all(text).map(|parsed| parsed.behaviour)
+    }
+
+    /// Every image has as many frames as its name has letters.
+    fn parse_all(text: &str) -> Result<Parsed, ManifestError> {
+        parse(text, |name| {
             let frames = name.len() as u32;
             let bytes = (frames * CANVAS * CANVAS * 4) as usize;
             let strip = Strip::new(frames * CANVAS, CANVAS, vec![0; bytes]);
             Ok::<_, ManifestError>(strip.expect("the strip has whole frames"))
-        })?;
-        Ok(parsed.behaviour)
+        })
     }
 
     /// Parses [`VALID`] after replacing the first `from` with `to`.
@@ -522,6 +564,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn animations_can_share_an_image() {
+        let text = VALID.replacen("speed = 96", "speed = 96\nimage = \"wave\"", 1);
+        let parsed = parse_all(&text).expect("the image name is valid");
+        // Sorted by name: idle, panic, stroll, wave.
+        assert!(Arc::ptr_eq(&parsed.strips[2], &parsed.strips[3]));
+        let animations = parsed.behaviour.animations();
+        assert_eq!(animations[2].frames, animations[3].frames);
+        let used: Vec<_> = parsed.used.iter().map(String::as_str).collect();
+        assert_eq!(used, ["idle", "panic", "wave"]);
+    }
+
+    #[test]
+    fn an_image_name_cannot_leave_the_folder_of_its_pet() {
+        for bad in ["", "../wave", "/wave", "Wave", "wave.png"] {
+            assert_eq!(
+                animation_fault("speed = 96", &format!("speed = 96\nimage = \"{bad}\"")),
+                AnimationFault::Image(bad.into())
+            );
+        }
+    }
+
     /// Together with the two tests below: no file can describe a pet that gets
     /// stuck.
     #[test]
@@ -542,7 +606,15 @@ mod tests {
             AnimationFault::NextIsDrag("panic".into())
         );
         assert_eq!(event_fault("start = \"panic\""), EventFault::IsDrag);
-        for event in ["drop", "click", "double_click", "summon"] {
+        for event in [
+            "drop",
+            "crash",
+            "slam",
+            "click",
+            "double_click",
+            "summon",
+            "double_summon",
+        ] {
             assert_eq!(
                 event_fault(&format!("start = \"idle\"\n{event} = \"panic\"")),
                 EventFault::IsDrag,
@@ -576,10 +648,12 @@ mod tests {
     #[test]
     fn events_need_a_suitable_animation() {
         assert_eq!(event_fault("start = \"fly\""), EventFault::Unknown);
-        assert_eq!(
-            event_fault("start = \"idle\"\nsummon = \"wave\""),
-            EventFault::NotAWalk
-        );
+        for event in ["summon", "double_summon"] {
+            assert_eq!(
+                event_fault(&format!("start = \"idle\"\n{event} = \"wave\"")),
+                EventFault::NotAWalk
+            );
+        }
         assert!(
             edited("start = \"idle\"", "start = \"idle\"\nsummon = \"stroll\"").is_ok(),
             "a walk can answer a summon"
