@@ -145,7 +145,7 @@ fn setup_from_config(
     mut images: ResMut<Assets<Image>>,
     mut layouts: ResMut<Assets<TextureAtlasLayout>>,
 ) {
-    let source = config.skin_source(&paths::skins_dir());
+    let source = config.skin_source(&paths::skins_dir_for(&config.skin));
     let (skin, table) = load_or_builtin(&source, &mut images, &mut layouts);
     info!(
         "loaded skin {:?} ({} columns)",

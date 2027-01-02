@@ -81,10 +81,24 @@ A skin is a directory holding `sheet.png` and `skin.ron`. The sheet is a strict
 `skin.ron`. Frame counts, frame rate, sprite size, walk speed, state durations
 and transition weights all come from the manifest, so a skin needs no code.
 
-The koala is built into the binary. User skins live beside the config, in
-`skins/<name>/`, and are selected with `skin = "<name>"`. `assets/skins/panda`
-is a bundled example of a user skin: copy it into your `skins/` folder and set
-`skin = "panda"`.
+The koala is built into the binary. To try the panda with an installed build,
+copy the whole [panda](assets/skins/panda) directory into the skins folder
+for your platform, so you have `skins/panda/skin.ron` and `skins/panda/sheet.png`:
+
+- macOS: `~/Library/Application Support/com.batates.batates/skins/`
+- Linux: `$XDG_DATA_HOME/batates/skins/` (default `~/.local/share/batates/skins/`)
+- Windows: `%APPDATA%\batates\batates\data\skins\`
+
+Set `skin` under `[app]` in your [config](#configuration) and restart Batates:
+
+```toml
+[app]
+skin = "panda"
+```
+
+`BATATES_CONFIG` only changes the config file location. In a development
+checkout, `assets/skins/<name>/skin.ron` takes precedence when present,
+so you can try the examples without copying them.
 
 Build one from a folder of `<state>_<frame>.png` files:
 

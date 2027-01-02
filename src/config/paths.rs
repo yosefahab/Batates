@@ -29,15 +29,17 @@ pub fn default_config_path() -> PathBuf {
     }
 }
 
-/// The directory holding user-installed skins, one subdirectory per skin.
-///
-/// A repo-local `assets/skins` wins when present so a development checkout
-/// works without installing anything.
-pub fn skins_dir() -> PathBuf {
+/// Prefer a checkout's example only when it has the requested manifest.
+/// Other skins can still be installed in the user's data directory.
+pub fn skins_dir_for(name: &str) -> PathBuf {
     let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/skins");
-    if local.is_dir() {
+    if local.join(name).join("skin.ron").is_file() {
         return local;
     }
+    user_skins_dir()
+}
+
+fn user_skins_dir() -> PathBuf {
     match project_dirs() {
         Some(dirs) => dirs.data_dir().join("skins"),
         None => PathBuf::from("skins"),
@@ -56,10 +58,12 @@ mod tests {
 
     #[test]
     fn skins_dir_finds_the_repo_copy_in_a_checkout() {
-        let dir = skins_dir();
-        assert!(
-            dir.join("panda").is_dir(),
-            "{dir:?} should hold the panda skin"
-        );
+        let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/skins");
+        assert_eq!(skins_dir_for("panda"), local);
+    }
+
+    #[test]
+    fn checkout_does_not_hide_user_skins() {
+        assert_eq!(skins_dir_for("my-custom-pet"), user_skins_dir());
     }
 }
