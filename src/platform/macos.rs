@@ -75,7 +75,9 @@ pub fn run(start: impl FnOnce(Surface) -> App) -> Result<(), OverlayError> {
         let view = view.clone();
         RcBlock::new(move |_| view.clicked_elsewhere())
     };
-    // Reports only events that went to other apps.
+    // Reports only events that went to other apps. Touches on other apps are not
+    // among them: AppKit keeps touches, and the clicks it makes from them, inside
+    // the touched app.
     let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
         NSEventMask::LeftMouseDown,
         &on_click,
