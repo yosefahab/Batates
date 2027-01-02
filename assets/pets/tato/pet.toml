@@ -1,0 +1,59 @@
+# Tato, designed by YosefAhab.
+# sheet.png is drawn by scripts/draw_tato.py.
+
+frame_size = [64, 88]
+fps = 8
+
+[animations.idle]
+row = 0
+frames = 8
+fps = 6
+duration = [3, 8]
+next = { walk = 4, vibe = 3, hello = 1, nap = 1 }
+
+[animations.walk]
+row = 1
+frames = 8
+fps = 10
+speed = 70
+next = { idle = 3, vibe = 1 }
+
+[animations.vibe]
+row = 2
+frames = 8
+duration = [4, 10]
+next = { idle = 2, walk = 1 }
+
+[animations.hello]
+row = 3
+frames = 8
+fps = 9
+once = true
+next = { idle = 1 }
+
+[animations.hop]
+row = 4
+frames = 8
+fps = 12
+once = true
+next = { idle = 1 }
+
+[animations.nap]
+row = 5
+frames = 8
+fps = 3
+duration = [8, 20]
+next = { idle = 1 }
+
+[animations.drag]
+row = 6
+frames = 8
+fps = 9
+
+[on]
+start = "hello"
+drag = "drag"
+drop = "idle"
+click = "hello"
+double_click = "hop"
+summon = "walk"

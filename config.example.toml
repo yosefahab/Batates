@@ -13,9 +13,9 @@
 
 [app]
 # The pets on screen, 1 to 64 names. Repeat a name to get more of that pet.
-# Built in: koala, panda, felix, finn, floyd, frank. Any other name is a folder
+# Built in: tato, felix, finn, floyd, frank. Any other name is a folder
 # in your pets folder. A name is never a path.
-pets = ["koala"]
+pets = ["tato"]
 
 # Sprite scale multiplier.
 scale = 1.5
