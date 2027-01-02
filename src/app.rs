@@ -51,6 +51,7 @@ pub struct App {
     paths: Paths,
     gallery: Gallery,
     pets_folder: Option<FolderWatch>,
+    login: Option<FolderWatch>,
     tray: Option<Tray>,
     /// Whether the tray menu shows something old.
     menu_outdated: bool,
@@ -75,6 +76,7 @@ impl App {
             wander: config.wander,
             gallery: Gallery::new(paths.gallery.clone(), paths.pets.clone()),
             pets_folder: FolderWatch::new(&paths.pets),
+            login: login::watch(),
             paths,
             tray: Tray::new(),
             menu_outdated: true,
@@ -133,7 +135,9 @@ impl App {
         self.world.tick(dt);
 
         self.receive_pets();
-        self.menu_outdated |= self.pets_folder.as_ref().is_some_and(FolderWatch::changed);
+        for watch in [&self.pets_folder, &self.login].into_iter().flatten() {
+            self.menu_outdated |= watch.changed();
+        }
         let commands: Vec<_> = self.tray.iter().flat_map(Tray::commands).collect();
         for command in commands {
             self.run(command)?;
@@ -173,7 +177,8 @@ impl App {
                 self.world.set_wander(on);
                 self.save(&Setting::Wander(on));
             }
-            Command::StartAtLogin(on) => {
+            Command::ToggleStartAtLogin => {
+                let on = login::enabled() == Some(false);
                 if let Err(error) = login::set(on) {
                     error!("could not change whether Batates starts at login: {error}");
                 }
