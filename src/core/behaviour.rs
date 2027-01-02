@@ -152,16 +152,29 @@ pub struct Reactions {
     pub drag: AnimationId,
     /// Plays when a dropped pet lands.
     pub drop: AnimationId,
+    /// Plays in place of `drop` when the pet was let go high up.
+    pub crash: Option<AnimationId>,
+    /// Plays when the user hits the edge of the screen with the pet.
+    pub slam: Option<AnimationId>,
     pub click: Option<AnimationId>,
     pub double_click: Option<AnimationId>,
     pub summon: Option<AnimationId>,
+    pub double_summon: Option<AnimationId>,
     /// Plays when two pets come face to face.
     pub meet: Option<AnimationId>,
 }
 
 impl Reactions {
     fn all(&self) -> impl Iterator<Item = AnimationId> {
-        let optional = [self.click, self.double_click, self.summon, self.meet];
+        let optional = [
+            self.crash,
+            self.slam,
+            self.click,
+            self.double_click,
+            self.summon,
+            self.double_summon,
+            self.meet,
+        ];
         [self.start, self.drag, self.drop]
             .into_iter()
             .chain(optional.into_iter().flatten())
@@ -308,7 +321,10 @@ mod tests {
                 drop: stand,
                 click: None,
                 double_click: None,
+                crash: None,
+                slam: None,
                 summon: None,
+                double_summon: None,
                 meet: None,
             },
         )

@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: CC-BY-NC-ND-4.0
 """Draws Tato, the default pet, and the app icon made from his face.
 
-Tato is a puppet of separate parts. A Pose says how the parts stand, and each
-animation is a function from a frame number to a Pose. To add an animation, add
+Tato is a puppet of separate parts. A Pose says how the parts stand, Joints say
+where they are, and each animation is a function from a frame number to one of them. To add an animation, add
 such a function and its number of frames to ANIMATIONS, then describe it in
 assets/pets/tato/pet.toml.
 
@@ -58,6 +58,24 @@ class Pose:
     dark: float = 0  # 1 is a black shape with white eyes
     behind: tuple = ()  # things drawn behind him, as functions of the image
     front: tuple = ()  # things drawn in front of him
+
+
+@dataclass(frozen=True)
+class Joints:
+    """Where each part is on the canvas, for when he does not stand upright."""
+
+    hip: tuple
+    shoulder: tuple
+    head: tuple
+    turned: float  # head angle, degrees
+    legs: tuple  # (knee, foot) of the far and the near leg
+    arms: tuple  # (elbow, hand) of the far and the near arm
+    bag: tuple
+    bag_turned: float = 0
+    eyes: str = "open"  # or "wide" or "shut"
+    look: int = 2
+    band: int = 0
+    rock: tuple = None
 
 
 def part(img, draw_shape, shade=None, slide=lambda mask: mask, fill=WHITE, shade_fill=SHADE):
@@ -183,11 +201,7 @@ def draw_glyph(img, kind, x, y):
         img.putpixel(p, INK if kind in ("z", "!") else NOTE)
 
 
-def draw(p):
-    """Draws one frame, from the back part to the front part."""
-    img = Image.new("RGBA", (SIZE, SIZE))
-    for thing in p.behind:
-        thing(img)
+def draw_upright(img, p):
     hip = (CX, GROUND - 15 - p.lift + p.squash)
     top = (CX + p.lean, hip[1] - 20)
     neck = (top[0], top[1] - 6)
@@ -252,6 +266,67 @@ def draw(p):
     if p.side:
         arm(-1, p.arm_l, p.bend_l, p.hand_l, shoulder=3)
     draw_head(img, head, neck, p)
+
+
+def draw_turned_head(img, p):
+    """Draws the head and headphones at any angle."""
+    P = lambda x, y: turn((p.head[0] + x, p.head[1] + y), p.head, p.turned)
+    top = -16 - p.band
+    part(img, stroke([P(-17.5, -2), P(-16.8, top - 0.5), P(17, top + 0.5), P(18, -2)], 1.9))
+    around = [k * math.pi / 8 for k in range(16)]
+    for x in (-14.5, 15.0):
+        part(img, poly([P(x + 3 * math.cos(a), -1.5 + 4 * math.sin(a)) for a in around]))
+    part(
+        img,
+        poly([P(-12, -10.5), P(13, -10.5), P(13.6, 7), P(11.5, 10), P(-11.5, 9.5), P(-13.2, 8)]),
+        shade=poly([P(11.6, -12), P(20, -12), P(20, 14), P(2, 14), P(4, 8.6), P(10, 7)]),
+    )
+    d = ImageDraw.Draw(img)
+    for x in (-6.5 + p.look, 6.5 + p.look):
+        if p.eyes == "shut":
+            d.line([round(v) for end in (P(x - 2, -2), P(x + 2, -2)) for v in end], fill=INK)
+        else:
+            ex, ey = (round(v - 0.5) for v in P(x, -2.5))
+            d.rectangle([ex, ey - (p.eyes == "wide"), ex + 1, ey + 1], fill=INK)
+
+
+def draw_joints(img, p):
+    if p.rock:
+        x, y = p.rock
+        part(img, poly([(x - 3, y + 2), (x - 1.5, y - 2), (x + 2, y - 1.5), (x + 3, y + 2)]), fill=SHADE)
+    length = math.dist(p.hip, p.shoulder)
+    # From his back to his front, across the body.
+    ax, ay = (p.hip[1] - p.shoulder[1]) / length, (p.shoulder[0] - p.hip[0]) / length
+    across = lambda c, d: (c[0] + ax * d, c[1] + ay * d)
+    for knee, foot in p.legs:
+        part(img, stroke([p.hip, knee, foot], 2.4))
+    far, near = p.arms
+    part(img, stroke([p.shoulder, *far], 2.2))
+    chin = turn((p.head[0], p.head[1] + 10), p.head, p.turned)
+    part(img, stroke([p.shoulder, chin], 2.2))
+    body = [(p.hip, -4.8), (p.shoulder, -4), (p.shoulder, 4), (p.hip, 4.8)]
+    front = [(p.hip, 2), (p.shoulder, 2), (p.shoulder, 9), (p.hip, 9)]
+    part(img, poly([across(*c) for c in body]), shade=poly([across(*c) for c in front]))
+    part(img, stroke([across(p.shoulder, 3), across(p.hip, -3.5)], 1.9))
+    B = lambda x, y: turn((p.bag[0] + x, p.bag[1] + y), p.bag, p.bag_turned)
+    part(
+        img,
+        poly([B(-4.6, -4.6), B(4.6, -4.6), B(4.6, 4.8), B(-4.6, 4.8)]),
+        shade=poly([B(-9, 2.5), B(9, 2.5), B(9, 9), B(-9, 9)]),
+    )
+    part(img, stroke([p.shoulder, *near], 2.2))
+    draw_turned_head(img, p)
+
+
+def draw(p):
+    """Draws one frame, from the back part to the front part."""
+    img = Image.new("RGBA", (SIZE, SIZE))
+    if isinstance(p, Joints):
+        draw_joints(img, p)
+        return img
+    for thing in p.behind:
+        thing(img)
+    draw_upright(img, p)
     for glyph in p.extra:
         draw_glyph(img, *glyph)
     for thing in p.front:
@@ -427,6 +502,9 @@ DAZED = Pose(
 
 
 def bonk(i):
+    """He hits the edge, falls on his butt, and sees birds."""
+    if i >= FRAMES:
+        return dizzy(i % FRAMES)
     flat = Pose(side=True, lean=5, head=(5, 0), eyes="shut", arm_l=-60, arm_r=70, foot_l=(-5, 0), foot_r=(6, 0))
     back = replace(flat, lift=3, lean=-2, head=(-3, 0), eyes="wide", arm_l=-90, arm_r=100, foot_l=(5, 0))
     sit = replace(DAZED, eyes="shut", foot_l=(12, 4), foot_r=(15, 5), arm_l=40, arm_r=60)
@@ -440,6 +518,62 @@ def bonk(i):
         replace(DAZED, tilt=3, band=1),
         replace(DAZED, tilt=5),
     )[i]
+
+
+def crash(i):
+    """He lands on his butt, gets up and rubs it."""
+    if i < 4:
+        return replace(bonk(i + 4), eyes="shut")
+    if i < 8:
+        return replace(DAZED, eyes="shut", head=(0, 2 + i % 2), tilt=3)
+    if i == 8:
+        return Pose(side=True, squash=8, lean=6, head=(3, 2), tilt=8, eyes="shut", foot_l=(-2, 0), foot_r=(7, 0), hand_l=(-3, -8), hand_r=(14, -8), bag=-50)
+    if i == 9:
+        return Pose(squash=4, eyes="shut", arm_l=30, arm_r=30)
+    if i >= 34:
+        return Pose(squash=35 - i)
+    k = i - 10
+    up = (0, -2, 0, 2)[k % 4]
+
+    def arms(img):
+        for side in (-1, 1):
+            shoulder, elbow = (CX + 4 * side, GROUND - 32), (CX + 14 * side, GROUND - 24 + up)
+            part(img, stroke([shoulder, elbow, (CX + 2 * side, GROUND - 15 + up)], 2.2))
+
+    return Pose(
+        eyes="shut" if k < 16 else "open",
+        look=(0, 0) if k < 16 else (-3, 0) if k < 20 else (3, 0),
+        hand_l=(-2, -26),  # behind his body, in place of the arms that rub
+        hand_r=(2, -26),
+        behind=(arms,),
+    )
+
+
+def slam(i):
+    """He lands on his butt, sees birds, and rubs his head."""
+    if i < 4:
+        return bonk(i + 4)
+    if i < 20:
+        return dizzy((i - 4) % FRAMES)
+    if i >= 36:
+        return replace(DAZED, eyes="open", head=(0, 1))
+    k = i - 20
+    dx = (0, 2, 3, 2, 0, -2, -3, -2)[k % 8]
+    hurts = k < 11
+
+    def arm(img):
+        hand = (CX + 8 + dx, GROUND - 47 + abs(dx) // 3)
+        part(img, stroke([(CX + 1, GROUND - 20), (CX + 20, GROUND - 33), hand], 2.2))
+
+    return replace(
+        DAZED,
+        eyes="shut" if hurts else "open",
+        look=(0, 0) if hurts else (1, 1),
+        head=(-2, 3),
+        tilt=5 + dx * 0.6,
+        hand_r=(6, -15),  # behind the arm that rubs
+        front=(arm,),
+    )
 
 
 def dizzy(i):
@@ -458,10 +592,6 @@ def dizzy(i):
         behind=tuple(draw_bird for near, draw_bird in birds if not near),
         front=tuple(draw_bird for near, draw_bird in birds if near),
     )
-
-
-def approach(i):
-    return walk(i)
 
 
 # A hand or foot holds on for four frames and moves down by CLIMB_STEP in each,
@@ -512,27 +642,30 @@ def gum_ball(x, y, r, stretch=0):
     return thing
 
 
-def chew(i):
-    shut = i % 2
-    return Pose(
-        side=True,
-        head=(0, shut),
-        look=(2, 0),
-        arm_l=18,
-        arm_r=18,
-        front=(gum_ball(7, 49 + shut, 1.6 + 0.2 * shut),),
-    )
+CHEWS = 14
 
 
 def blow(i):
-    r = (2, 3, 5, 4, 7, 9, 11, 13)[i]
+    """He chews, then blows a bubble."""
+    if i < CHEWS:
+        shut = i % 2
+        return Pose(
+            side=True,
+            head=(0, shut),
+            look=(2, 0),
+            arm_l=18,
+            arm_r=18,
+            front=(gum_ball(7, 49 + shut, 1.6 + 0.2 * shut),),
+        )
+    k = i - CHEWS
+    r = (2, 3, 5, 4, 7, 9, 11, 13)[k]
     return Pose(
         side=True,
-        tilt=-0.9 * i,
+        tilt=-0.9 * k,
         look=(2, 0),
-        eyes="shut" if i == 3 else "open",
-        arm_l=18 + 2 * i,
-        arm_r=18 + 2 * i,
+        eyes="shut" if k == 3 else "open",
+        arm_l=18 + 2 * k,
+        arm_r=18 + 2 * k,
         front=(gum_ball(6 + r * 0.85, 48 - r * 0.75, r),),
     )
 
@@ -567,14 +700,12 @@ def splat(i):
         d = ImageDraw.Draw(img)
         d.polygon(edge, fill=GUM)
         d.point((50, 44), fill=WHITE)
-        if i > 3:
-            d.line([57, 53, 57, 50 + i], fill=GUM_SHADE)
 
     return Pose(
         side=True,
         lift=4,
         tilt=-3,
-        eyes="shut" if i == 5 else "wide",
+        eyes="wide",
         look=(1, 0),
         arm_l=60,
         arm_r=60,
@@ -601,10 +732,6 @@ def copter(i):
     )
 
 
-def hover(i):
-    return copter(i)
-
-
 def stall(i):
     down = (0, 0, 2, 5, 9, 12, 12, 12)[i]
     return Pose(
@@ -625,15 +752,11 @@ def stall(i):
 
 
 def high_five(i):
-    up = (0, 0.5, 1, 1, 1, 1, 0.6, 0)[i]
-    clap = i in (3, 4, 5)
+    """His hand reaches further than his headphones, so the hands touch first."""
     return Pose(
-        lean=round(4 * up),
-        head=(round(-9 * up), 0),
-        tilt=-6 * up,
         look=(2, 0),
-        arm_r=24 + (86 if clap else 120) * up,
-        bend_r=8 if clap else 25 * up,
+        arm_r=(24, 60, 95, 0, 0, 0, 70, 24)[i],
+        hand_r=(24, -39) if 2 < i < 6 else None,
         squash=(0, 1, 1, 0, 0, 0, 0, 0)[i],
         band=(0, 0, 0, 2, 1, 0, 0, 0)[i],
         eyes="happy" if 2 < i < 7 else "open",
@@ -731,32 +854,58 @@ def sneeze(i):
     return Pose(side=True, band=(3, 1, 0, 0)[i - 18], squash=(2, 1, 0, 0)[i - 18], look=(1, 0), eyes=("shut", "open")[i > 18])
 
 
+FLAT = Joints(
+    hip=(30, 89),
+    shoulder=(48, 86),
+    head=(66, 75),
+    turned=97,
+    legs=(((23, 89), (15, 90)), ((23, 91), (15, 93))),
+    arms=(((62, 90), (88, 90)), ((58, 92), (84, 93))),
+    bag=(34, 79),
+    bag_turned=-8,
+    eyes="shut",
+)
+LOOK_BACK = replace(
+    FLAT,
+    shoulder=(48, 79),
+    head=(54, 59),
+    turned=4,
+    arms=(((57, 87), (65, 93)), ((52, 89), (59, 93.5))),
+    bag=(33, 78),
+    bag_turned=-14,
+    eyes="open",
+    look=-3,
+)
+# (number of frames, where his parts are)
+TRIP = (
+    # A foot catches on a rock, and he flies.
+    (1, Joints((44, 80), (48, 61), (51, 42), 6, (((38, 86), (31, 90)), ((52, 86), (59, 92.5))), (((42, 66), (37, 71)), ((55, 66), (61, 63))), (37, 80), rock=(65, 92))),
+    (1, Joints((45, 78), (55, 61), (63, 44), 22, (((38, 82), (29, 81)), ((52, 85), (56, 92.5))), (((61, 65), (68, 63)), ((62, 68), (69, 68))), (35, 73), 30, "wide", band=2, rock=(75, 88))),
+    (1, Joints((42, 70), (57, 62), (69, 50), 45, (((34, 70), (25, 67)), ((38, 78), (33, 84))), (((65, 67), (72, 70)), ((63, 70), (70, 75))), (38, 59), 50, "wide", band=3, rock=(85, 80))),
+    (1, Joints((39, 60), (56, 65), (69, 65), 72, (((32, 56), (25, 50)), ((31, 60), (23, 57))), (((63, 74), (70, 80)), ((60, 76), (66, 83))), (44, 51), 75, "wide", band=3, rock=(92, 84))),
+    # He lands on his face, and his legs go over his head.
+    (1, Joints((46, 50), (53, 65), (64, 74), 105, (((45, 42), (49, 35)), ((42, 43), (41, 35))), (((62, 82), (84, 92)), ((47, 76), (42, 86))), (40, 62), 110, "shut")),
+    (2, Joints((54, 41), (54, 61), (64, 71), 118, (((61, 36), (69, 34)), ((59, 34), (66, 29))), (((62, 82), (84, 92)), ((47, 74), (43, 85))), (44, 57), 130, "shut")),
+    (1, Joints((52, 46), (53, 63), (64, 73), 110, (((58, 40), (65, 36)), ((56, 38), (61, 31))), (((62, 82), (84, 92)), ((47, 75), (43, 86))), (42, 58), 125, "shut", band=2)),
+    # His body comes down first, his legs a moment later.
+    (1, Joints((35, 70), (49, 78), (65, 75), 100, (((30, 63), (33, 55)), ((28, 64), (28, 56))), (((62, 88), (87, 91)), ((56, 89), (80, 93))), (39, 64), 30, "shut")),
+    (1, replace(FLAT, hip=(30, 88), legs=(((24, 82), (23, 74)), ((23, 83), (20, 75))), band=2)),
+    (1, replace(FLAT, legs=(((23, 86), (17, 81)), ((22, 87), (15, 84))))),
+    (8, FLAT),
+    # He checks who saw it.
+    (1, replace(LOOK_BACK, shoulder=(48, 82), head=(62, 70), turned=45, look=2)),
+    (6, LOOK_BACK),
+    (4, replace(LOOK_BACK, head=(55, 59), look=3)),
+    (4, LOOK_BACK),
+    # He gets up.
+    (2, Joints((35, 75), (50, 77), (64, 70), 28, (((30, 84), (22, 92.5)), ((43, 83), (38, 92.5))), (((54, 85), (59, 93.5)), ((51, 86), (53, 93.5))), (37, 66), -5)),
+    (1, Joints((40, 79), (51, 63), (58, 45), 14, (((32, 84), (23, 90)), ((50, 84), (47, 92.5))), (((45, 69), (40, 75)), ((57, 70), (63, 75))), (33, 74), 25, band=2)),
+)
+TRIP = tuple(joints for frames, joints in TRIP for _ in range(frames))
+
+
 def trip(i):
-    """He stumbles, catches himself, and checks who saw it."""
-    fall = (0, 3, 6, 8, 8, 6, 3, 1)
-    if i < 8:
-        k = fall[i]
-        return Pose(
-            side=True,
-            lean=k,
-            head=(k, k // 2),
-            tilt=2 * k,
-            squash=k // 2,
-            eyes="wide",
-            look=(2, 1),
-            arm_l=-20 * (i % 2) - 9 * k,
-            arm_r=30 * ((i + 1) % 2) + 12 * k,
-            foot_l=((-3, -6, -9, -8, 2, 8, 6, 2)[i], (0, 2, 5, 6, 4, 0, 0, 0)[i]),
-            foot_r=((4, 5, 5, 6, 6, 5, 5, 4)[i], 0),
-            band=min(3, k // 2),
-            bag=-4 * k,
-        )
-    if i < 20:
-        side = (-3, 3)[((i - 8) // 3) % 2]
-        return Pose(look=(side, 0), head=(side // 3, 0), squash=1, eyes="open")
-    # He whistles as if nothing happened.
-    k = i - 20
-    return Pose(eyes="shut", tilt=-3, look=(0, -1), band=k % 2, extra=(("note", 22, 40 - 2 * k),))
+    return TRIP[i]
 
 
 def guitar(i):
@@ -798,21 +947,19 @@ ANIMATIONS = {
     nap: FRAMES,
     drag: FRAMES,
     run: FRAMES,
-    bonk: FRAMES,
-    dizzy: FRAMES,
-    approach: FRAMES,
+    bonk: 5 * FRAMES,
+    crash: 36,
+    slam: 38,
     climb: FRAMES,
-    chew: FRAMES,
-    blow: FRAMES,
+    blow: CHEWS + FRAMES,
     bubble: FRAMES,
-    splat: FRAMES,
+    splat: FRAMES // 2,  # he hangs in the air for it, so it is short
     copter: FRAMES,
-    hover: FRAMES,
     stall: FRAMES,
     high_five: FRAMES,
     snack: 24,
     sneeze: 22,
-    trip: 26,
+    trip: len(TRIP),
     guitar: FRAMES,
     limbo: 24,
 }

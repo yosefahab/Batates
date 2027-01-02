@@ -11,16 +11,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{self, Config, Setting};
+use crate::config::{self, Config, MAX_PETS, Setting};
 use crate::core::kind::{PetKind, PetName, Sprite};
 use crate::core::rng::PetRng;
 use crate::core::screen::{PetScale, Screen, Surface};
 use crate::core::world::World;
 use crate::kind;
 use crate::shell::folder;
+use crate::shell::gallery::Gallery;
 use crate::shell::login;
 use crate::shell::quit::{self, QuitFlag};
 use crate::shell::tray::{Command, Switches, Tray};
+use crate::shell::watch::FolderWatch;
 
 /// The time between two updates.
 pub const TICK: Duration = Duration::from_millis(33);
@@ -29,11 +31,13 @@ pub const TICK: Duration = Duration::from_millis(33);
 /// sleeping computer, the pets continue where they were.
 const MAX_STEP: Duration = Duration::from_millis(250);
 
-/// Where the app keeps its files.
+/// Where the app finds its files.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub config: PathBuf,
     pub pets: PathBuf,
+    /// The address of the shared pets.
+    pub gallery: String,
 }
 
 /// Everything about the running app that does not depend on the platform.
@@ -43,6 +47,8 @@ pub struct App {
     click_to_summon: bool,
     wander: bool,
     paths: Paths,
+    gallery: Gallery,
+    pets_folder: Option<FolderWatch>,
     tray: Option<Tray>,
     quit: QuitFlag,
     started: Instant,
@@ -62,6 +68,8 @@ impl App {
             scale: config.scale,
             click_to_summon: config.click_to_summon,
             wander: config.wander,
+            gallery: Gallery::new(paths.gallery.clone(), paths.pets.clone()),
+            pets_folder: FolderWatch::new(&paths.pets),
             paths,
             tray: Tray::new(),
             quit: quit::listen(),
@@ -91,7 +99,7 @@ impl App {
 
     /// The pointer moved while it was down.
     pub fn drag(&mut self, to: Vec2) {
-        self.world.drag(to);
+        self.world.drag(to, self.started.elapsed());
     }
 
     /// The pointer went up, or the system took it away.
@@ -106,7 +114,7 @@ impl App {
     )]
     pub fn click_elsewhere(&mut self, x: f32) {
         if self.click_to_summon {
-            self.world.summon(x);
+            self.world.summon(x, self.started.elapsed());
         }
     }
 
@@ -117,6 +125,10 @@ impl App {
         self.last_tick = now;
         self.world.tick(dt);
 
+        self.receive_pets();
+        if self.pets_folder.as_ref().is_some_and(FolderWatch::changed) {
+            self.refresh_menu();
+        }
         let commands: Vec<_> = self.tray.iter().flat_map(Tray::commands).collect();
         for command in commands {
             self.run(command)?;
@@ -156,6 +168,8 @@ impl App {
                     error!("could not change whether Batates starts at login: {error}");
                 }
             }
+            Command::OpenGallery => self.gallery.open(),
+            Command::Download(name) => self.gallery.download(name),
             Command::NewPet => match kind::create_starter(&self.paths.pets) {
                 Ok(dir) => folder::show(dir),
                 Err(error) => error!("could not make a new pet: {error}"),
@@ -168,6 +182,20 @@ impl App {
         }
         self.refresh_menu();
         ControlFlow::Continue(())
+    }
+
+    /// Puts the pets that were downloaded on screen, as far as there is room.
+    fn receive_pets(&mut self) {
+        let (changed, arrived) = self.gallery.update();
+        for name in &arrived {
+            if self.world.names().count() < MAX_PETS {
+                self.add(name);
+                self.save_pets();
+            }
+        }
+        if changed {
+            self.refresh_menu();
+        }
     }
 
     /// Adds a pet, or warns and skips it if it is broken.
@@ -205,7 +233,7 @@ impl App {
                 start_at_login: login::enabled(),
             };
             let available = kind::available(&self.paths.pets);
-            tray.show(&available, self.world.names(), switches);
+            tray.show(&available, self.world.names(), &self.gallery, switches);
         }
     }
 }

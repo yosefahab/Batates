@@ -1,6 +1,6 @@
 //! Finding and loading pets, from the pets folder or from the binary.
 //!
-//! A pet is a folder with a `pet.toml` and one PNG image per animation.
+//! A pet is a folder with a `pet.toml` and the PNG images of its animations.
 
 pub mod manifest;
 
@@ -16,39 +16,20 @@ use manifest::{ManifestError, Parsed};
 struct BuiltinPet {
     name: &'static str,
     manifest: &'static str,
-    /// The PNG image of each animation, by animation name.
+    /// The PNG images, by name.
     strips: &'static [(&'static str, &'static [u8])],
 }
 
 macro_rules! builtin_pet {
-    ($dir:literal, $name:literal, [$($animation:literal),+ $(,)?]) => {
+    ($dir:literal, $name:literal, [$($image:literal),+ $(,)?]) => {
         BuiltinPet {
             name: $name,
             manifest: include_str!(concat!("../../assets/", $dir, "/pet.toml")),
             strips: &[$((
-                $animation,
-                include_bytes!(concat!("../../assets/", $dir, "/", $animation, ".png")),
+                $image,
+                include_bytes!(concat!("../../assets/", $dir, "/", $image, ".png")),
             )),+],
         }
-    };
-}
-
-macro_rules! frog {
-    ($dir:literal, $name:literal) => {
-        builtin_pet!(
-            $dir,
-            $name,
-            [
-                "chilling",
-                "dragged",
-                "eating",
-                "idle",
-                "jumping",
-                "sending_love",
-                "sitting",
-                "walking",
-            ]
-        )
     };
 }
 
@@ -56,24 +37,22 @@ const TATO: BuiltinPet = builtin_pet!(
     "pets/tato",
     "tato",
     [
-        "approach",
         "blow",
         "bonk",
         "bubble",
-        "chew",
         "climb",
         "copter",
-        "dizzy",
+        "crash",
         "drag",
         "guitar",
         "hello",
         "high_five",
         "hop",
-        "hover",
         "idle",
         "limbo",
         "nap",
         "run",
+        "slam",
         "snack",
         "sneeze",
         "splat",
@@ -84,12 +63,7 @@ const TATO: BuiltinPet = builtin_pet!(
     ]
 );
 
-const BUILTIN_PETS: [BuiltinPet; 4] = [
-    TATO,
-    frog!("pets/felix", "felix"),
-    frog!("pets/floyd", "floyd"),
-    frog!("pets/frank", "frank"),
-];
+const BUILTIN_PETS: [BuiltinPet; 1] = [TATO];
 
 /// The simple pet that authors copy and draw over.
 const STARTER: BuiltinPet = builtin_pet!("starter", "my_pet", ["drag", "idle", "walk"]);
@@ -118,27 +92,62 @@ pub enum LoadError {
     },
     #[error("pet.toml: {0}")]
     Manifest(#[from] ManifestError),
+    #[error("could not save it: {0}")]
+    Save(#[source] std::io::Error),
+}
+
+/// A pet that loaded, and what its author may want to know about it.
+#[derive(Debug)]
+pub struct Checked {
+    pub kind: PetKind,
+    pub author: Option<String>,
+    /// The images that it can show.
+    pub used: BTreeSet<String>,
+    /// The image files in its folder that it never shows.
+    pub unused: Vec<String>,
 }
 
 /// Loads one pet. A folder in `pets_dir` wins over a built-in pet.
 pub fn load(name: &PetName, pets_dir: &Path) -> Result<PetKind, LoadError> {
-    check(name, pets_dir).map(|(kind, _)| kind)
+    find(name, pets_dir).map(|checked| checked.kind)
 }
 
-/// Loads one pet, and lists the images in its folder that it never shows.
-fn check(name: &PetName, pets_dir: &Path) -> Result<(PetKind, Vec<String>), LoadError> {
+fn find(name: &PetName, pets_dir: &Path) -> Result<Checked, LoadError> {
     let dir = pets_dir.join(name.as_str());
-    if !dir.is_dir() {
-        return BUILTIN_PETS
-            .iter()
-            .find(|pet| pet.name == name.as_str())
-            .ok_or(LoadError::NotFound(dir))
-            .and_then(|pet| load_builtin(name, pet))
-            .map(|(kind, _)| (kind, Vec::new()));
+    if dir.is_dir() {
+        return check_folder(name, &dir);
     }
+    BUILTIN_PETS
+        .iter()
+        .find(|pet| pet.name == name.as_str())
+        .ok_or(LoadError::NotFound(dir))
+        .and_then(|pet| load_builtin(name, pet))
+}
 
-    let read = |file: &str| {
-        std::fs::read(dir.join(file)).map_err(|source| LoadError::Read {
+/// Loads the pet in this folder.
+pub fn check_folder(name: &PetName, dir: &Path) -> Result<Checked, LoadError> {
+    let mut checked = read_pet(name, |file| std::fs::read(dir.join(file)))?;
+    checked.unused = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|file| {
+            let image = file.strip_suffix(".png").filter(|_| !file.starts_with('.'));
+            image.is_some_and(|image| !checked.used.contains(image))
+        })
+        .collect();
+    checked.unused.sort();
+    Ok(checked)
+}
+
+/// Loads a pet whose files come from `read`, which gets their names.
+fn read_pet(
+    name: &PetName,
+    mut read: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
+) -> Result<Checked, LoadError> {
+    let mut read = |file: &str| {
+        read(file).map_err(|source| LoadError::Read {
             file: file.to_string(),
             source,
         })
@@ -147,52 +156,80 @@ fn check(name: &PetName, pets_dir: &Path) -> Result<(PetKind, Vec<String>), Load
         file: "pet.toml".to_string(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
     })?;
-    let (kind, used) = build(name, &manifest, |animation| {
-        let file = format!("{animation}.png");
+    build(name, &manifest, |image| {
+        let file = format!("{image}.png");
         decode_strip(&file, &read(&file)?)
+    })
+}
+
+/// Puts a shared pet into `pets_dir`. `fetch` gets its files by name.
+///
+/// The pet is loaded before anything is saved, so a broken one leaves no trace.
+/// Only its `pet.toml`, its license and the images that it names are fetched. A
+/// folder that is already there is never changed.
+pub fn install(
+    name: &PetName,
+    pets_dir: &Path,
+    mut fetch: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
+) -> Result<(), LoadError> {
+    let mut files = Vec::new();
+    let mut keep = |file: &str| {
+        let bytes = fetch(file)?;
+        files.push((file.to_string(), bytes.clone()));
+        Ok(bytes)
+    };
+    read_pet(name, &mut keep)?;
+    keep("LICENSE").map_err(|source| LoadError::Read {
+        file: "LICENSE".to_string(),
+        source,
     })?;
-    let mut unused: Vec<String> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|file| {
-            let image = file.strip_suffix(".png").filter(|_| !file.starts_with('.'));
-            image.is_some_and(|animation| !used.contains(animation))
-        })
-        .collect();
-    unused.sort();
-    Ok((kind, unused))
+    save_folder(&pets_dir.join(name.as_str()), &files).map_err(LoadError::Save)
+}
+
+/// Writes a new folder, which appears only when it is complete.
+fn save_folder(dir: &Path, files: &[(String, Vec<u8>)]) -> std::io::Result<()> {
+    if dir.exists() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    // A name that starts with a dot is not a pet.
+    let name = dir.file_name().expect("a pet folder has a name");
+    let part = dir.with_file_name(format!(".{}.part", name.display()));
+    if part.exists() {
+        std::fs::remove_dir_all(&part)?;
+    }
+    std::fs::create_dir_all(&part)?;
+    for (file, bytes) in files {
+        std::fs::write(part.join(file), bytes)?;
+    }
+    std::fs::rename(&part, dir)
 }
 
 /// The pet that stands in when no other can be loaded.
 pub fn tato() -> PetKind {
     let name = PetName::new(TATO.name).expect("tato is a folder name");
-    let (kind, _) = load_builtin(&name, &TATO).expect("the built-in Tato is valid");
-    kind
+    load_builtin(&name, &TATO)
+        .expect("the built-in Tato is valid")
+        .kind
 }
 
-fn load_builtin(
-    name: &PetName,
-    pet: &BuiltinPet,
-) -> Result<(PetKind, BTreeSet<String>), LoadError> {
-    build(name, pet.manifest, |animation| {
+fn load_builtin(name: &PetName, pet: &BuiltinPet) -> Result<Checked, LoadError> {
+    build(name, pet.manifest, |image| {
         let (_, png) = pet
             .strips
             .iter()
-            .find(|(strip, _)| *strip == animation)
+            .find(|(strip, _)| *strip == image)
             .expect("a built-in pet has an image for each of its animations");
-        decode_strip(&format!("{animation}.png"), png)
+        decode_strip(&format!("{image}.png"), png)
     })
 }
 
-/// Makes a pet, and lists the animations that something can start.
 fn build(
     name: &PetName,
     manifest: &str,
     load_strip: impl FnMut(&str) -> Result<Strip, LoadError>,
-) -> Result<(PetKind, BTreeSet<String>), LoadError> {
+) -> Result<Checked, LoadError> {
     let Parsed {
+        author,
         behaviour,
         strips,
         used,
@@ -202,7 +239,12 @@ fn build(
         behaviour,
         strips,
     };
-    Ok((kind, used))
+    Ok(Checked {
+        kind,
+        author,
+        used,
+        unused: Vec::new(),
+    })
 }
 
 /// Every pet that can be added, sorted by name, with the images it never shows,
@@ -222,7 +264,7 @@ pub fn available(pets_dir: &Path) -> Vec<(PetName, Result<Vec<String>, LoadError
     names
         .into_iter()
         .map(|name| {
-            let result = check(&name, pets_dir).map(|(_, unused)| unused);
+            let result = find(&name, pets_dir).map(|checked| checked.unused);
             (name, result)
         })
         .collect()
@@ -377,7 +419,7 @@ mod tests {
     #[test]
     fn builtin_pets_are_valid_and_never_get_stuck() {
         for pet in BUILTIN_PETS.iter().chain([&STARTER]) {
-            let (kind, used) = load_builtin(&name(pet.name), pet)
+            let Checked { kind, used, .. } = load_builtin(&name(pet.name), pet)
                 .unwrap_or_else(|error| panic!("{}: {error}", pet.name));
             let behaviour = &kind.behaviour;
             let animations = behaviour.animations().len();
@@ -422,7 +464,8 @@ mod tests {
         let screen = Screen::new(surface, PetScale::new(2).expect("2 is a valid scale"));
         let canvas = (CANVAS * screen.zoom()) as i32;
         for pet in &BUILTIN_PETS {
-            let (kind, _) = load_builtin(&name(pet.name), pet).expect("built-in pets are valid");
+            let loaded = load_builtin(&name(pet.name), pet);
+            let kind = loaded.expect("built-in pets are valid").kind;
             let kind = std::sync::Arc::new(kind);
             let rng = PetRng::from_seed(Seed(3));
             let mut world = World::new(screen, rng, Duration::from_millis(250), true);
@@ -439,12 +482,12 @@ mod tests {
                 }
             }
             let on = &kind.behaviour.reactions;
-            let asked = [on.click, on.double_click, Some(on.drag)];
+            let asked = [on.click, on.double_click, on.crash, on.slam, Some(on.drag)];
             for (index, strip) in kind.strips.iter().enumerate() {
                 assert!(
                     shown.contains(&std::sync::Arc::as_ptr(strip))
                         || asked.contains(&Some(AnimationId(index))),
-                    "{} never showed animation {index}",
+                    "{} never showed the image of animation {index}",
                     pet.name
                 );
             }
@@ -455,7 +498,8 @@ mod tests {
     #[test]
     fn builtin_pets_stand_on_the_bottom_edge() {
         for pet in BUILTIN_PETS.iter().chain([&STARTER]) {
-            let (kind, _) = load_builtin(&name(pet.name), pet).expect("built-in pets are valid");
+            let loaded = load_builtin(&name(pet.name), pet);
+            let kind = loaded.expect("built-in pets are valid").kind;
             let start = kind.strip(kind.behaviour.reactions.start);
             let touches = (0..CANVAS).any(|x| start.pixel(0, false, x, CANVAS - 1)[3] > 0);
             assert!(touches, "{}", pet.name);
@@ -495,9 +539,9 @@ mod tests {
         std::fs::create_dir(dir.0.join(".hidden")).expect("the temp dir is writable");
         let list = available(&dir.0);
         let names: Vec<_> = list.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["broken", "felix", "floyd", "frank", "tato"]);
+        assert_eq!(names, ["broken", "tato"]);
         let broken: Vec<_> = list.iter().map(|(_, result)| result.is_err()).collect();
-        assert_eq!(broken, [true, false, false, false, false]);
+        assert_eq!(broken, [true, false]);
     }
 
     #[test]
@@ -513,6 +557,72 @@ mod tests {
             .find(|(name, _)| name.as_str() == "my_pet")
             .and_then(|(_, result)| result.as_ref().ok());
         assert_eq!(unused, Some(&vec!["bonk.png".to_string()]));
+    }
+
+    /// The files of the starter pet, as if somebody shared it.
+    fn shared(file: &str) -> std::io::Result<Vec<u8>> {
+        match file {
+            "pet.toml" => Ok(STARTER.manifest.into()),
+            "LICENSE" => Ok(b"CC0".into()),
+            _ => STARTER
+                .strips
+                .iter()
+                .find(|(image, _)| file.strip_suffix(".png") == Some(image))
+                .map(|(_, png)| png.to_vec())
+                .ok_or(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).expect("the folder exists");
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.expect("the entry is readable").file_name())
+            .map(|name| name.into_string().expect("the name is text"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_shared_pet_is_installed_with_its_license() {
+        let dir = TempDir::new("install");
+        let pets = dir.0.join("pets");
+        install(&name("bob"), &pets, shared).expect("the starter pet is valid");
+        load(&name("bob"), &pets).expect("the installed pet loads");
+        assert_eq!(files(&pets), ["bob"]);
+        let expected = ["LICENSE", "drag.png", "idle.png", "pet.toml", "walk.png"];
+        assert_eq!(files(&pets.join("bob")), expected);
+    }
+
+    #[test]
+    fn a_shared_pet_that_is_broken_or_incomplete_leaves_no_trace() {
+        let dir = TempDir::new("incomplete");
+        for missing in ["pet.toml", "LICENSE", "walk.png"] {
+            let result = install(&name("bob"), &dir.0, |file| match file {
+                _ if file == missing => Err(std::io::ErrorKind::NotFound.into()),
+                _ => shared(file),
+            });
+            assert!(
+                matches!(&result, Err(LoadError::Read { file, .. }) if file == missing),
+                "{result:?}"
+            );
+        }
+        let result = install(&name("bob"), &dir.0, |file| match file {
+            "idle.png" => Ok(b"not a png".into()),
+            _ => shared(file),
+        });
+        assert!(matches!(result, Err(LoadError::Image { .. })), "{result:?}");
+        assert!(files(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn a_shared_pet_never_replaces_a_folder() {
+        let dir = TempDir::new("replace");
+        let mine = dir.0.join("bob");
+        std::fs::create_dir(&mine).expect("the temp dir is writable");
+        let result = install(&name("bob"), &dir.0, shared);
+        assert!(matches!(result, Err(LoadError::Save(_))), "{result:?}");
+        assert!(files(&mine).is_empty());
     }
 
     #[test]

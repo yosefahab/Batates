@@ -121,7 +121,10 @@ mod tests {
                 drop: IDLE,
                 click: None,
                 double_click: None,
+                crash: None,
+                slam: None,
                 summon: None,
+                double_summon: None,
                 meet: None,
             },
         )

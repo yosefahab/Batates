@@ -15,7 +15,7 @@ the screen, and you can click them, drag them and drop them.
 Clicks on a pet go to the pet. Clicks next to it, even in a gap in the drawing,
 go to the window below.
 
-A click anywhere else calls the nearest pet. This does not work with a finger on
+A click anywhere else calls the nearest pet, and a double click makes Tato run. This does not work with a finger on
 macOS, or at all on Linux: there the system does not tell an app about touches or
 clicks outside its own window.
 
@@ -73,23 +73,31 @@ silently ignored setting.
 
 ## Pets
 
-Four pets are built in: `tato`, designed by YosefAhab, and the frogs `felix`,
-`floyd` and `frank`, drawn by Ray (WAIBU).
-Add and remove them from the tray menu, which saves your choice in the
+One pet is built in: `tato`, designed by YosefAhab.
+Add and remove pets from the tray menu, which saves your choice in the
 [config](#configuration). You can also list them there yourself. Repeat a name to
 get more of that pet:
 
 ```toml
 [app]
-pets = ["tato", "floyd", "floyd"]
+pets = ["tato", "tato"]
 ```
 
 A pet that cannot be loaded is skipped. The tray menu shows what is wrong with it.
 If none can be loaded, you get Tato.
 
+### Get more
+
+"Add pet > Get more pets" in the tray menu lists the pets that people share in
+[batates-pets](https://github.com/yosefahab/batates-pets). "Refresh list" loads the
+list, and a click on a pet downloads it into your pets folder. Batates only goes
+online for these two.
+
+To share your own pet, add it there.
+
 ### Make your own
 
-1. Pick "Make a new pet" in the tray menu. It copies a simple pet into your pets
+1. Pick "Add pet > Create your own pet" in the tray menu. It copies a simple pet into your pets
    folder and opens it.
 2. Rename the folder. Its name is the pet's name.
 3. Draw over the images, and change `pet.toml` if you want other animations.
@@ -103,8 +111,8 @@ The pets folder is at:
 
 Your own pet wins over a built-in pet with the same name.
 
-Each animation is one PNG image with the animation's name, such as `idle.png`. It
-is a row of 1 to 64 frames of 96x96 pixels, played from left to right. Most pixel
+Each animation shows one PNG image, which has the animation's name, such as
+`idle.png`, unless the animation names another one with `image`. An image is a row of 1 to 64 frames of 96x96 pixels, played from left to right. Most pixel
 art editors can export this as a horizontal strip.
 
 Draw the pet facing right, with its feet on the bottom edge. It is flipped when it
@@ -137,10 +145,12 @@ click = "sip_coffee"
 summon = "stroll"
 ```
 
-| Setting | Meaning                                                                 |
-| ------- | ----------------------------------------------------------------------- |
-| `fps`   | Frames per second, 1 to 30, default 12. An animation can set its own    |
-| `next`  | What can follow. An animation with a bigger number is picked more often |
+| Setting         | Meaning                                                                 |
+| --------------- | ----------------------------------------------------------------------- |
+| `fps`           | Frames per second, 1 to 30, default 12. An animation can set its own    |
+| `author`        | Your name. Only needed at the top of a pet that you share               |
+| `next`          | What can follow. An animation with a bigger number is picked more often |
+| `image = "run"` | Show `run.png`. Several animations can show the same image              |
 
 An animation ends in one way, so use only one of these:
 
@@ -169,8 +179,11 @@ back per frame. Multiply that by the frames per second to get the `speed`.
 | `start`                 | the pet appears (required)                                   |
 | `drag`                  | you drag the pet, and while it falls (required). It has no ending and no `next` |
 | `drop`                  | the pet lands. Without it, the `start` animation plays       |
+| `crash`                 | the pet lands after you let go of it high up. Without it, `drop` plays |
+| `slam`                  | you drag the pet into the left or right edge fast. It falls, and this plays when it lands |
 | `click`, `double_click` | you click the pet. Without them, it does not react           |
 | `summon`                | you click somewhere else. It needs an animation with `speed` |
+| `double_summon`         | you double-click somewhere else. It also needs `speed`. Without it, the pet answers with `summon` |
 | `meet`                  | the pet comes face to face with another one. It cannot use `speed` or `rise` |
 
 Two pets meet when both have a `meet` animation and one walks up to the other. They
@@ -179,7 +192,8 @@ above the bottom edge, in frames 4 to 6 at 10 frames per second, and it also fit
 Tato's high five. Each pet then waits a minute before it meets another.
 
 A pet that could get stuck is rejected, and so is a misspelled setting. The tray menu
-shows an image that no animation uses.
+shows an image that no animation uses. `batates --check <folder>` checks a pet without
+starting it.
 
 ## Development
 
@@ -189,6 +203,9 @@ cargo clippy --all-targets
 cargo fmt --all
 ```
 
+`$BATATES_GALLERY` replaces the address that shared pets come from, to try out a copy
+of `batates-pets`.
+
 The codebase splits into pure logic and plumbing:
 
 - `src/core/` - the pets and everything that happens to them. No windowing, no OS
@@ -197,7 +214,8 @@ The codebase splits into pure logic and plumbing:
   platform.
 - `src/app.rs` - connects the two with the tray and the config.
 - `src/config/`, `src/kind/` - parsing and validating files into typed values.
-- `src/shell/` - the tray icon, starting at login, and the requests to quit.
+- `src/shell/` - the tray icon, downloading pets, starting at login, and the requests
+  to quit.
 
 `packaging/` holds the macOS `Info.plist` and the Linux `.desktop` file.
 `scripts/` holds the programs that draw Tato and the starter pet.
@@ -213,7 +231,6 @@ The codebase splits into pure logic and plumbing:
 - Tato, the app icon and `scripts/draw_tato.py` are
   [CC BY-NC-ND 4.0](assets/pets/tato/LICENSE): you may share them unchanged and
   for free, with credit to YosefAhab.
-- Felix, Floyd and Frank are MIT, by Ray (WAIBU).
 - The starter pet and `scripts/draw_starter.py` are
   [CC0](https://creativecommons.org/publicdomain/zero/1.0/): use them for
   anything.

@@ -8,9 +8,12 @@ mod platform;
 mod shell;
 
 use clap::Parser;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use app::{App, Paths};
+use core::kind::PetName;
+use shell::gallery::GALLERY;
 use shell::quit;
 
 /// Exit code for a config the user must fix.
@@ -27,6 +30,27 @@ struct Cli {
     /// Ask a running instance to exit, then quit.
     #[arg(long)]
     quit: bool,
+
+    /// Check these pet folders, and say what is wrong with them.
+    #[arg(long, value_name = "FOLDER", num_args = 1..)]
+    check: Vec<PathBuf>,
+}
+
+/// Prints what is in a pet folder, or what its author must fix.
+fn check(dir: &Path) -> Result<(), String> {
+    let folder = dir.file_name().and_then(|name| name.to_str());
+    let name = folder
+        .and_then(PetName::new)
+        .ok_or_else(|| format!("{}: this is not the name of a pet", dir.display()))?;
+    let pet = kind::check_folder(&name, dir).map_err(|error| format!("{name}: {error}"))?;
+    if !pet.unused.is_empty() {
+        return Err(format!("{name}: not used: {}", pet.unused.join(", ")));
+    }
+    let by = pet
+        .author
+        .map_or(String::new(), |author| format!(", by {author}"));
+    println!("{name}{by}: {} images, no problems", pet.used.len());
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -50,6 +74,17 @@ fn main() -> ExitCode {
         };
     }
 
+    if !cli.check.is_empty() {
+        let mut result = ExitCode::SUCCESS;
+        for dir in &cli.check {
+            if let Err(problem) = check(dir) {
+                eprintln!("{problem}");
+                result = ExitCode::FAILURE;
+            }
+        }
+        return result;
+    }
+
     #[cfg(target_os = "linux")]
     if let Err(problem) = platform::linux::session::check() {
         eprintln!("{problem}");
@@ -65,6 +100,7 @@ fn main() -> ExitCode {
     let paths = Paths {
         config: config::config_path(),
         pets: config::paths::pets_dir(),
+        gallery: std::env::var("BATATES_GALLERY").unwrap_or_else(|_| GALLERY.to_string()),
     };
     let config = match config::load_config(&paths.config) {
         Ok(config) => config.unwrap_or_default(),
