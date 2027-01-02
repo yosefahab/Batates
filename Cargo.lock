@@ -408,7 +408,6 @@ dependencies = [
  "pollster",
  "rand 0.9.5",
  "rand_chacha",
- "ron",
  "serde",
  "thiserror 2.0.20",
  "toml 0.9.12+spec-1.1.0",

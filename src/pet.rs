@@ -1,18 +1,16 @@
 //! ECS glue: wires the pure `core` logic to Bevy components and systems.
 //!
 //! Everything decision-making lives in `core`. The systems here only move data
-//! between the ECS and those pure functions, which is why none of them contain
-//! branching on pet state.
+//! between the ECS and those pure functions.
 
 use bevy::prelude::*;
-use std::time::Duration;
+use std::sync::Arc;
 
 use crate::config::{Config, paths};
 use crate::core::PetSystems;
 use crate::core::animation::{AnimationCursor, atlas_index, step_animation};
-use crate::core::brain::{
-    BrainStep, Locomotion, PetBrain, PetState, StateTable, plan_duration, step_brain,
-};
+use crate::core::behaviour::{AnimationId, PetEvent};
+use crate::core::brain::{BrainInput, BrainStep, PetBrain, step_brain};
 use crate::core::coords::{SurfaceOrigin, surface_to_world};
 #[cfg(target_os = "linux")]
 use crate::core::hitbox::aggregate_input_region;
@@ -20,19 +18,19 @@ use crate::core::hitbox::{pet_rect_world, pick_topmost};
 use crate::core::input::{
     GestureConfig, GestureState, Intent, InteractionTier, PointerAt, PointerSample,
 };
-use crate::core::movement::{Facing, facing_from_velocity, steer_toward, travel_time};
+use crate::core::movement::{Facing, facing_from_velocity, steer_toward};
 use crate::core::rng::PetRng;
-use crate::skin::{Skin, load_or_builtin};
+use crate::kind::{PetKind, Roster, load_roster};
 
 /// Everything one pet's brain tick touches. Named because the tuple is long
 /// enough that spelling it inline obscures the system's signature.
 type BrainTickData<'a> = (
+    &'a Kind,
     &'a mut PetBrain,
     &'a mut AnimationCursor,
     &'a mut PendingInterrupt,
     &'a mut MoveTarget,
     &'a mut Velocity,
-    &'a Transform,
 );
 
 /// Fraction of the surface that initial pets are scattered over, so several
@@ -49,10 +47,6 @@ const SPAWN_SCATTER_FALLBACK: Vec2 = Vec2::splat(150.0);
 /// outline, so it reads as a halo rather than overlapping the green box.
 const DEBUG_DRAG_OUTLINE_SCALE: f32 = 1.1;
 
-/// Headroom added to a walk's estimated travel time, so a walk ends on arrival
-/// rather than on the clock.
-const TRAVEL_GRACE: Duration = Duration::from_secs(2);
-
 /// Slack around a pet's box so it is not pixel-precise to click.
 #[cfg(target_os = "linux")]
 const INPUT_REGION_PADDING: f32 = 4.0;
@@ -60,6 +54,10 @@ const INPUT_REGION_PADDING: f32 = 4.0;
 /// Marker for a pet entity.
 #[derive(Component, Debug)]
 pub struct Pet;
+
+/// What kind of pet this is: its looks and its behaviour.
+#[derive(Component, Debug, Clone, Deref)]
+pub struct Kind(pub Arc<PetKind>);
 
 /// Current velocity in world units per second.
 #[derive(Component, Debug, Default)]
@@ -69,9 +67,9 @@ pub struct Velocity(pub Vec2);
 #[derive(Component, Debug, Default)]
 pub struct MoveTarget(pub Option<Vec2>);
 
-/// A state change requested by input, consumed by the brain next tick.
+/// An animation started by an event, consumed by the brain next tick.
 #[derive(Component, Debug, Default)]
-pub struct PendingInterrupt(pub Option<PetState>);
+pub struct PendingInterrupt(pub Option<AnimationId>);
 
 pub struct PetPlugin;
 
@@ -125,8 +123,9 @@ impl Plugin for PetPlugin {
 }
 
 /// Ask for a pet to exist.
-#[derive(Message, Debug, Clone, Copy)]
+#[derive(Message, Debug, Clone)]
 pub struct SpawnPet {
+    pub kind: Arc<PetKind>,
     pub at: Vec2,
 }
 
@@ -145,13 +144,10 @@ fn setup_from_config(
     mut images: ResMut<Assets<Image>>,
     mut layouts: ResMut<Assets<TextureAtlasLayout>>,
 ) {
-    let source = config.skin_source(&paths::skins_dir_for(&config.skin));
-    let (skin, table) = load_or_builtin(&source, &mut images, &mut layouts);
-    info!(
-        "loaded skin {:?} ({} columns)",
-        skin.geometry.name,
-        skin.columns()
-    );
+    let roster = load_roster(&config.pets, &paths::pets_dir(), &mut images, &mut layouts);
+    for kind in &roster.0 {
+        info!("loaded the pet `{}`", kind.name);
+    }
 
     // Click-to-summon needs a global cursor, which only some backends have.
     // The config can turn it off, but cannot turn it on where it cannot work:
@@ -165,16 +161,15 @@ fn setup_from_config(
         InteractionTier::PetOnly
     };
 
-    commands.insert_resource(skin);
-    commands.insert_resource(table);
+    commands.insert_resource(roster);
     commands.insert_resource(PetRng::from_seed(config.seed));
     commands.insert_resource(config.gestures);
     commands.insert_resource(tier);
 }
 
-/// Requests the configured number of pets.
+/// Requests the configured pets.
 fn request_initial_pets(
-    config: Res<Config>,
+    roster: Res<Roster>,
     surface: Option<Res<SurfaceOrigin>>,
     mut rng: ResMut<PetRng>,
     mut spawns: MessageWriter<SpawnPet>,
@@ -185,8 +180,9 @@ fn request_initial_pets(
         .map(|s| s.size * SPAWN_SCATTER)
         .unwrap_or(SPAWN_SCATTER_FALLBACK);
 
-    for _ in 0..config.pets.0.get() {
+    for kind in &roster.0 {
         spawns.write(SpawnPet {
+            kind: kind.clone(),
             at: rng.point_in(half),
         });
     }
@@ -197,8 +193,6 @@ fn spawn_requested_pets(
     mut commands: Commands,
     mut requests: MessageReader<SpawnPet>,
     config: Res<Config>,
-    skin: Res<Skin>,
-    table: Res<StateTable>,
     mut rng: ResMut<PetRng>,
     existing: Query<&Transform, With<Pet>>,
 ) {
@@ -211,27 +205,30 @@ fn spawn_requested_pets(
         .map_or(0, |m| m + 1);
 
     for (next_order, request) in (first_order..).zip(requests.read()) {
-        let state = PetState::Chilling;
+        let kind = &request.kind;
+        let start = kind.behaviour.reactions.start;
         let cursor = AnimationCursor::default();
-        let planned = plan_duration(table.get(state), &mut rng);
+        let index = atlas_index(kind.behaviour.get(start), kind.grid.columns, &cursor);
 
         commands.spawn((
             Pet,
-            PetBrain::new(state, planned),
-            AnimationCursor::default(),
+            Kind(kind.clone()),
+            PetBrain::new(start, &kind.behaviour, &mut rng),
+            cursor,
             Velocity::default(),
             MoveTarget::default(),
-            PendingInterrupt::default(),
+            // Entering `start` through the brain gives a walk its target.
+            PendingInterrupt(Some(start)),
             Facing::default(),
             Sprite::from_atlas_image(
-                skin.image.clone(),
+                kind.image.clone(),
                 TextureAtlas {
-                    layout: skin.layout.clone(),
-                    index: atlas_index(state, skin.columns(), &cursor),
+                    layout: kind.layout.clone(),
+                    index,
                 },
             ),
-            // Scale is set once here and never written again: the old code drove
-            // facing through scale.x, which broke both the size and the hitbox.
+            // Scale stays positive: facing is `Sprite::flip_x`, and the hitbox
+            // is computed from the scale.
             Transform::from_translation(request.at.extend(next_order as f32))
                 .with_scale(Vec3::splat(config.scale.0)),
         ));
@@ -255,8 +252,7 @@ fn normalize_input(
     cfg: Res<GestureConfig>,
     tier: Res<InteractionTier>,
     surface: Option<Res<SurfaceOrigin>>,
-    skin: Res<Skin>,
-    pets: Query<(Entity, &Transform), With<Pet>>,
+    pets: Query<(Entity, &Transform, &Kind), With<Pet>>,
 ) {
     let Some(surface) = surface else { return };
 
@@ -270,13 +266,13 @@ fn normalize_input(
 
         let candidates: Vec<(Entity, f32, Rect)> = pets
             .iter()
-            .map(|(entity, transform)| {
+            .map(|(entity, transform, kind)| {
                 (
                     entity,
                     transform.translation.z,
                     pet_rect_world(
                         transform.translation.truncate(),
-                        skin.frame_size(),
+                        kind.frame_size(),
                         transform.scale.x,
                     ),
                 )
@@ -299,7 +295,7 @@ fn apply_intents(
     mut intents: MessageReader<Intent>,
     mut pets: Query<
         (
-            Entity,
+            &Kind,
             &mut PendingInterrupt,
             &mut Transform,
             &mut MoveTarget,
@@ -308,52 +304,44 @@ fn apply_intents(
     >,
 ) {
     for intent in intents.read() {
-        match *intent {
+        let (pet, event) = match *intent {
             Intent::Summon { to } => {
                 // Only the nearest pet answers, so a group does not pile onto
                 // the same point.
                 let nearest = pets
-                    .iter()
-                    .min_by(|a, b| {
-                        let da = a.2.translation.truncate().distance_squared(to.0);
-                        let db = b.2.translation.truncate().distance_squared(to.0);
-                        da.total_cmp(&db)
+                    .iter_mut()
+                    .filter_map(|(kind, interrupt, transform, target)| {
+                        let walk = kind.behaviour.reactions.to(PetEvent::Summon)?;
+                        let distance = transform.translation.truncate().distance_squared(to.0);
+                        Some((distance, walk, interrupt, target))
                     })
-                    .map(|(entity, ..)| entity);
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
 
-                if let Some(pet) = nearest
-                    && let Ok((_, mut interrupt, _, mut target)) = pets.get_mut(pet)
-                {
+                if let Some((_, walk, mut interrupt, mut target)) = nearest {
                     target.0 = Some(to.0);
-                    interrupt.0 = Some(PetState::Walking);
+                    interrupt.0 = Some(walk);
                 }
-            }
-            Intent::Grab { pet, .. } => {
-                if let Ok((_, mut interrupt, _, _)) = pets.get_mut(pet) {
-                    interrupt.0 = Some(PetState::Dragged);
-                }
+                continue;
             }
             Intent::DragTo { pet, to } => {
                 if let Ok((_, _, mut transform, _)) = pets.get_mut(pet) {
                     transform.translation.x = to.0.x;
                     transform.translation.y = to.0.y;
                 }
+                continue;
             }
-            Intent::Release { pet } => {
-                if let Ok((_, mut interrupt, _, _)) = pets.get_mut(pet) {
-                    interrupt.0 = Some(PetState::Sitting);
-                }
-            }
-            Intent::Pet { pet } => {
-                if let Ok((_, mut interrupt, _, _)) = pets.get_mut(pet) {
-                    interrupt.0 = Some(PetState::SendingLove);
-                }
-            }
-            Intent::Poke { pet } => {
-                if let Ok((_, mut interrupt, _, _)) = pets.get_mut(pet) {
-                    interrupt.0 = Some(PetState::Jumping);
-                }
-            }
+            Intent::Grab { pet, .. } => (pet, PetEvent::Drag),
+            Intent::Release { pet } => (pet, PetEvent::Drop),
+            Intent::Pet { pet } => (pet, PetEvent::Click),
+            Intent::Poke { pet } => (pet, PetEvent::DoubleClick),
+        };
+
+        // An event without a reaction must not cancel an earlier one, such as
+        // the drop that frees a held pet.
+        if let Ok((kind, mut interrupt, _, _)) = pets.get_mut(pet)
+            && let Some(animation) = kind.behaviour.reactions.to(event)
+        {
+            interrupt.0 = Some(animation);
         }
     }
 }
@@ -364,64 +352,36 @@ fn apply_intents(
 /// the target can never be one frame out of step with the brain.
 fn brain_tick(
     time: Res<Time>,
-    table: Res<StateTable>,
-    skin: Res<Skin>,
     config: Res<Config>,
     mut rng: ResMut<PetRng>,
     surface: Option<Res<SurfaceOrigin>>,
     mut pets: Query<BrainTickData, With<Pet>>,
 ) {
-    let dt = time.delta();
-    let frame_size = skin.frame_size();
-    for (mut brain, mut cursor, mut interrupt, mut target, mut velocity, transform) in &mut pets {
-        let def = table.get(brain.state);
-        // Entering a walk always assigns a target, so its absence means
-        // `locomote` cleared it on arrival.
-        let arrived = target.0.is_none();
-        let step = step_brain(
-            &mut brain,
-            def,
-            interrupt.0.take(),
-            cursor.finished,
-            arrived,
-            dt,
-            &mut rng,
-        );
+    for (kind, mut brain, mut cursor, mut interrupt, mut target, mut velocity) in &mut pets {
+        let input = BrainInput {
+            interrupt: interrupt.0.take(),
+            played: cursor.finished,
+            // Entering a walk always assigns a target, so its absence means
+            // `locomote` cleared it on arrival.
+            arrived: target.0.is_none(),
+        };
+        let step = step_brain(&mut brain, &kind.behaviour, input, time.delta(), &mut rng);
 
         let BrainStep::Enter(entered) = step else {
             continue;
         };
 
         cursor.restart();
-        brain.planned = plan_duration(table.get(entered), &mut rng);
 
-        match table.get(entered).locomotion {
-            Locomotion::Still | Locomotion::Held => {
-                velocity.0 = Vec2::ZERO;
-                target.0 = None;
-            }
-            Locomotion::Walk { speed } => {
-                // A summon has already set a target; otherwise wander.
-                if target.0.is_none()
-                    && let Some(surface) = surface.as_deref()
-                {
-                    let half = surface.size * 0.5 - frame_size * config.scale.0;
-                    target.0 = Some(rng.point_in(half.max(Vec2::ZERO)));
-                }
-
-                // Give the walk long enough to actually get there. Without this
-                // the drawn 2-8s duration can expire mid-journey and the pet
-                // abandons a spot the user explicitly sent it to. As with a
-                // `Once` animation, the drawn duration stays only as a backstop.
-                if let Some(to) = target.0
-                    && speed > 0.0
-                {
-                    let distance = (to - transform.translation.truncate()).length();
-                    brain.planned = brain
-                        .planned
-                        .max(travel_time(distance, speed) + TRAVEL_GRACE);
-                }
-            }
+        if kind.behaviour.get(entered).walk_speed().is_none() {
+            velocity.0 = Vec2::ZERO;
+            target.0 = None;
+        } else if target.0.is_none()
+            && let Some(surface) = surface.as_deref()
+        {
+            // A summon has already set a target; otherwise wander.
+            let half = surface.size * 0.5 - kind.frame_size() * config.scale.0;
+            target.0 = Some(rng.point_in(half.max(Vec2::ZERO)));
         }
     }
 }
@@ -429,17 +389,16 @@ fn brain_tick(
 /// Turns locomotion into velocity.
 fn locomote(
     time: Res<Time>,
-    table: Res<StateTable>,
-    mut pets: Query<(&PetBrain, &mut Velocity, &mut MoveTarget, &Transform), With<Pet>>,
+    mut pets: Query<(&Kind, &PetBrain, &mut Velocity, &mut MoveTarget, &Transform), With<Pet>>,
 ) {
     let dt = time.delta();
-    for (brain, mut velocity, mut target, transform) in &mut pets {
-        let Locomotion::Walk { speed } = table.get(brain.state).locomotion else {
+    for (kind, brain, mut velocity, mut target, transform) in &mut pets {
+        let Some(speed) = kind.behaviour.get(brain.animation).walk_speed() else {
             continue;
         };
         let Some(to) = target.0 else { continue };
 
-        match steer_toward(transform.translation.truncate(), to, speed, dt) {
+        match steer_toward(transform.translation.truncate(), to, speed.get(), dt) {
             Some(v) => velocity.0 = v,
             None => {
                 target.0 = None;
@@ -452,26 +411,10 @@ fn locomote(
 /// Applies velocity to position, and updates facing.
 fn integrate(
     time: Res<Time>,
-    table: Res<StateTable>,
-    mut pets: Query<
-        (
-            &PetBrain,
-            &mut Transform,
-            &mut Velocity,
-            &mut Facing,
-            &mut Sprite,
-        ),
-        With<Pet>,
-    >,
+    mut pets: Query<(&mut Transform, &Velocity, &mut Facing, &mut Sprite), With<Pet>>,
 ) {
     let dt = time.delta();
-    for (brain, mut transform, mut velocity, mut facing, mut sprite) in &mut pets {
-        // A held pet is positioned by the pointer, not by physics.
-        if matches!(table.get(brain.state).locomotion, Locomotion::Held) {
-            velocity.0 = Vec2::ZERO;
-            continue;
-        }
-
+    for (mut transform, velocity, mut facing, mut sprite) in &mut pets {
         transform.translation.x += velocity.0.x * dt.as_secs_f32();
         transform.translation.y += velocity.0.y * dt.as_secs_f32();
 
@@ -486,19 +429,17 @@ fn integrate(
 /// Advances animation frames.
 fn animate(
     time: Res<Time>,
-    table: Res<StateTable>,
-    skin: Res<Skin>,
-    mut pets: Query<(&PetBrain, &mut AnimationCursor, &mut Sprite), With<Pet>>,
+    mut pets: Query<(&Kind, &PetBrain, &mut AnimationCursor, &mut Sprite), With<Pet>>,
 ) {
     let dt = time.delta();
-    for (brain, mut cursor, mut sprite) in &mut pets {
-        let def = table.get(brain.state);
-        step_animation(&mut cursor, def.frames, def.fps, def.playback, dt);
+    for (kind, brain, mut cursor, mut sprite) in &mut pets {
+        let animation = kind.behaviour.get(brain.animation);
+        step_animation(&mut cursor, animation, dt);
 
         let Some(atlas) = sprite.texture_atlas.as_mut() else {
             continue;
         };
-        atlas.index = atlas_index(brain.state, skin.columns(), &cursor);
+        atlas.index = atlas_index(animation, kind.grid.columns, &cursor);
     }
 }
 
@@ -510,15 +451,14 @@ fn animate(
 /// frame would loop on that.
 pub(crate) fn compute_input_region(
     surface: Option<Res<SurfaceOrigin>>,
-    skin: Res<Skin>,
-    pets: Query<&Transform, With<Pet>>,
+    pets: Query<(&Transform, &Kind), With<Pet>>,
     mut region: ResMut<crate::core::hitbox::DesiredInputRegion>,
 ) {
     let Some(surface) = surface else { return };
-    let rects = pets.iter().map(|transform| {
+    let rects = pets.iter().map(|(transform, kind)| {
         pet_rect_world(
             transform.translation.truncate(),
-            skin.frame_size(),
+            kind.frame_size(),
             transform.scale.x,
         )
     });
@@ -534,18 +474,17 @@ pub(crate) fn compute_input_region(
 fn draw_debug_overlay(
     mut gizmos: Gizmos,
     config: Res<Config>,
-    skin: Res<Skin>,
     gesture: Res<GestureState>,
-    pets: Query<(&Transform, &PetBrain), With<Pet>>,
+    pets: Query<(&Transform, &Kind, &PetBrain), With<Pet>>,
 ) {
     if !config.debug_overlay {
         return;
     }
 
-    for (transform, brain) in &pets {
+    for (transform, kind, brain) in &pets {
         let rect = pet_rect_world(
             transform.translation.truncate(),
-            skin.frame_size(),
+            kind.frame_size(),
             transform.scale.x,
         );
         // Green box: exactly the region that accepts clicks.
@@ -555,7 +494,7 @@ fn draw_debug_overlay(
             Color::srgb(0.0, 1.0, 0.2),
         );
         // A dragged pet turns the box magenta so state is visible too.
-        if brain.state == PetState::Dragged {
+        if kind.behaviour.get(brain.animation).is_held() {
             gizmos.rect_2d(
                 Isometry2d::from_translation(rect.center()),
                 rect.size() * DEBUG_DRAG_OUTLINE_SCALE,

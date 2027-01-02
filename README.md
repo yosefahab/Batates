@@ -74,40 +74,102 @@ overlay = true
 Green is the clickable box, red is where the app believes your cursor is. A gap
 between the crosshair and your real pointer is a coordinate bug.
 
-## Skins
+## Pets
 
-A skin is a directory holding `sheet.png` and `skin.ron`. The sheet is a strict
-`rows x columns` grid where the row is the state, in the order listed in
-`skin.ron`. Frame counts, frame rate, sprite size, walk speed, state durations
-and transition weights all come from the manifest, so a skin needs no code.
-
-The koala is built into the binary. To try the panda with an installed build,
-copy the whole [panda](assets/skins/panda) directory into the skins folder
-for your platform, so you have `skins/panda/skin.ron` and `skins/panda/sheet.png`:
-
-- macOS: `~/Library/Application Support/com.batates.batates/skins/`
-- Linux: `$XDG_DATA_HOME/batates/skins/` (default `~/.local/share/batates/skins/`)
-- Windows: `%APPDATA%\batates\batates\data\skins\`
-
-Set `skin` under `[app]` in your [config](#configuration) and restart Batates:
+Six pets are built in: `koala`, `panda`, `felix`, `finn`, `floyd` and `frank`.
+List the ones you want in your [config](#configuration) and restart Batates.
+Repeat a name to get more of that pet:
 
 ```toml
 [app]
-skin = "panda"
+pets = ["koala", "finn", "finn"]
 ```
 
-`BATATES_CONFIG` only changes the config file location. In a development
-checkout, `assets/skins/<name>/skin.ron` takes precedence when present,
-so you can try the examples without copying them.
+A pet that cannot be loaded is skipped with a warning. If none can be loaded,
+you get the koala.
 
-Build one from a folder of `<state>_<frame>.png` files:
+### Make your own
+
+A pet is a folder with a `sheet.png` and a `pet.toml`. The folder's name is the
+pet's name. Put it in the pets folder for your platform:
+
+- macOS: `~/Library/Application Support/com.batates.batates/pets/`
+- Linux: `$XDG_DATA_HOME/batates/pets/` (default `~/.local/share/batates/pets/`)
+- Windows: `%APPDATA%\batates\batates\data\pets\`
+
+Your own pet wins over a built-in pet with the same name.
+
+The sheet is a grid of equal frames, with one animation per row. Draw the pet
+facing right; it is flipped when it walks left. You choose the animations, their
+names, and how they follow each other:
+
+```toml
+frame_size = [64, 64]
+fps = 8
+
+[animations.idle]
+row = 0
+frames = 8
+duration = [3, 10]
+next = { stroll = 3, sip_coffee = 1 }
+
+[animations.stroll]
+row = 1
+frames = 8
+speed = 96
+next = { idle = 1 }
+
+[animations.sip_coffee]
+row = 2
+frames = 6
+once = true
+next = { idle = 1 }
+
+[animations.panic]
+row = 3
+frames = 4
+
+[on]
+start = "idle"
+drag = "panic"
+click = "sip_coffee"
+summon = "stroll"
+```
+
+| Setting      | Meaning                                                               |
+| ------------ | --------------------------------------------------------------------- |
+| `frame_size` | Width and height of one frame, in pixels                              |
+| `fps`        | Frames per second, 1 to 30, default 12. An animation can set its own  |
+| `row`        | The animation's row on the sheet, counted from 0 at the top           |
+| `frames`     | How many frames the row holds                                         |
+| `next`       | What can follow. An animation with a bigger number is picked more often |
+
+An animation ends in one way, so use only one of these:
+
+| Setting              | The animation ends when                                       |
+| -------------------- | ------------------------------------------------------------- |
+| `duration = [3, 10]` | a random time in this range has passed, in seconds (default)  |
+| `once = true`        | its last frame has played                                     |
+| `speed = 96`         | the pet arrives. This makes it walk, in points per second     |
+
+`[on]` says which animation each event starts:
+
+| Event                   | When                                                       |
+| ----------------------- | ---------------------------------------------------------- |
+| `start`                 | the pet appears (required)                                 |
+| `drag`                  | you drag the pet (required). It lasts until you drop it, so it has no ending and no `next` |
+| `drop`                  | you let go. Without it, the `start` animation plays        |
+| `click`, `double_click` | you click the pet. Without them, it does not react         |
+| `summon`                | you click the bare desktop. It needs an animation with `speed` |
+
+A pet that could get stuck is rejected at load, and so is a misspelled setting.
+
+To build the sheet and a starter `pet.toml` from a folder of
+`<animation>_<frame>.png` files, you need Python with Pillow:
 
 ```sh
-python3 scripts/make_sprite.py <frames-dir> --out <skin-dir>
+python3 scripts/make_sprite.py <frames-dir> --out <pet-dir>
 ```
-
-Every state must be present, and every state must have at least one transition
-out of it - a skin that could trap the pet is rejected at load.
 
 ## Development
 
@@ -124,7 +186,7 @@ logic and plumbing:
   wall-clock time, no `cfg(target_os)`. This is what the tests cover.
 - `src/platform/` - the window and the pointer, one backend per platform.
 - `src/pet.rs` - Bevy systems moving data between the two.
-- `src/config/`, `src/skin/` - parsing and validating files into typed values.
+- `src/config/`, `src/kind/` - parsing and validating files into typed values.
 - `src/shell/` - the tray icon, single-instance IPC (`--quit`) and shutdown.
 
 `packaging/` holds the macOS `Info.plist` and the Linux `.desktop` file, and

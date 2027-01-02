@@ -3,10 +3,10 @@
 mod camera;
 mod config;
 mod core;
+mod kind;
 mod pet;
 mod platform;
 mod shell;
-mod skin;
 
 use bevy::app::PluginGroupBuilder;
 use bevy::prelude::*;

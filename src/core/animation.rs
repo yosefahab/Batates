@@ -1,93 +1,74 @@
 //! Sprite-sheet frame stepping.
 //!
-//! The sheet is a strict `rows x columns` grid built by `scripts/make_sprite.py`,
-//! where the row is the state's position in [`PetState::ALL`]. That makes every
-//! frame index arithmetic, replacing the hand-maintained `match` of absolute
-//! indices which had drifted: `Chilling` was declared `(1, 60)` when row 0
-//! starts at 0, so its first frame had never rendered.
+//! The sheet is a strict `rows x columns` grid, and each animation owns one row.
 
 use bevy::prelude::*;
 use std::time::Duration;
 
-use super::brain::{PetState, Playback};
+use super::behaviour::Animation;
 
-/// Per-pet animation cursor.
-#[derive(Component, Debug, Clone)]
-pub struct AnimationCursor {
-    /// Frame within the current state, 0-based.
-    pub frame: u32,
-    pub elapsed: Duration,
-    /// Set once a `Once` animation has played its last frame.
-    pub finished: bool,
-}
+/// How many frames of an animation play per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fps(u8);
 
-impl Default for AnimationCursor {
-    fn default() -> Self {
-        Self {
-            frame: 0,
-            elapsed: Duration::ZERO,
-            finished: false,
-        }
+impl Fps {
+    /// The fastest rate a pet may ask for.
+    pub const MAX: u8 = 30;
+
+    /// Returns `None` outside `1..=MAX`.
+    pub fn new(fps: u8) -> Option<Self> {
+        (1..=Self::MAX).contains(&fps).then_some(Self(fps))
+    }
+
+    /// How long one frame stays on screen.
+    fn frame_time(self) -> Duration {
+        Duration::from_secs(1) / u32::from(self.0)
     }
 }
 
+/// Per-pet animation cursor.
+#[derive(Component, Debug, Clone, Default)]
+pub struct AnimationCursor {
+    /// Frame within the current animation, 0-based.
+    pub frame: u32,
+    pub elapsed: Duration,
+    /// Set once an animation that plays once has shown its last frame.
+    pub finished: bool,
+}
+
 impl AnimationCursor {
-    /// Resets to the first frame. Called on every state entry so the cursor can
-    /// never lag behind the brain.
+    /// Resets to the first frame. Called on every animation entry so the cursor
+    /// can never lag behind the brain.
     pub fn restart(&mut self) {
         *self = Self::default();
     }
 }
 
-/// Absolute atlas index of frame `n` of the state on `row`.
-pub fn frame_index(row: u32, columns: u32, n: u32) -> usize {
-    (row * columns + n) as usize
-}
-
-/// Atlas index for a state's current cursor position.
-pub fn atlas_index(state: PetState, columns: u32, cursor: &AnimationCursor) -> usize {
-    frame_index(state.row(), columns, cursor.frame)
+/// Atlas index of the frame that `cursor` points at.
+pub fn atlas_index(animation: &Animation, columns: u32, cursor: &AnimationCursor) -> usize {
+    (animation.row * columns + cursor.frame) as usize
 }
 
 /// Advances the cursor by `dt`.
 ///
-/// `frames` is the state's frame count and must be at least 1. A `Once`
-/// animation stops on its last frame and reports `finished`, which the brain
-/// treats as a reason to leave the state.
-pub fn step_animation(
-    cursor: &mut AnimationCursor,
-    frames: u32,
-    fps: u8,
-    playback: Playback,
-    dt: Duration,
-) {
-    debug_assert!(frames >= 1, "a state needs at least one frame");
-    if fps == 0 || frames <= 1 {
-        // A single-frame state (Sitting) has nothing to advance; marking it
-        // finished lets `Once` single-frame states still terminate.
-        cursor.finished = playback == Playback::Once;
+/// Every due frame is stepped, so a stall skips frames and does not slow the
+/// animation down.
+pub fn step_animation(cursor: &mut AnimationCursor, animation: &Animation, dt: Duration) {
+    if cursor.finished {
         return;
     }
 
-    let per_frame = Duration::from_secs_f32(1.0 / f32::from(fps));
+    let frame_time = animation.fps.frame_time();
     cursor.elapsed += dt;
-
-    // A loop rather than a single step so a long frame (a stall, a breakpoint)
-    // does not silently slow the animation down.
-    while cursor.elapsed >= per_frame {
-        cursor.elapsed -= per_frame;
-        match playback {
-            Playback::Loop => {
-                cursor.frame = (cursor.frame + 1) % frames;
-            }
-            Playback::Once => {
-                if cursor.frame + 1 >= frames {
-                    cursor.finished = true;
-                    cursor.elapsed = Duration::ZERO;
-                    break;
-                }
-                cursor.frame += 1;
-            }
+    while cursor.elapsed >= frame_time {
+        cursor.elapsed -= frame_time;
+        if cursor.frame + 1 < animation.frames {
+            cursor.frame += 1;
+        } else if animation.plays_once() {
+            cursor.finished = true;
+            return;
+        } else {
+            cursor.frame = 0;
         }
     }
 }
@@ -95,97 +76,101 @@ pub fn step_animation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::behaviour::{AnimationId, Ending, Exit, WeightedTable};
+    use std::num::NonZeroU16;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
 
-    /// Regression test for the shipped off-by-one: Chilling is row 0 and its
-    /// first frame is index 0, but the old table declared the range as (1, 60).
-    #[test]
-    fn chilling_starts_at_frame_zero() {
-        assert_eq!(frame_index(PetState::Chilling.row(), 61, 0), 0);
+    /// An animation at 10 fps, so one frame lasts exactly 100 ms.
+    fn animation(row: u32, frames: u32, ending: Ending) -> Animation {
+        Animation {
+            row,
+            frames,
+            fps: Fps::new(10).expect("10 is a valid frame rate"),
+            exit: Exit::Next {
+                ending,
+                next: WeightedTable::new(vec![(AnimationId(0), NonZeroU16::MIN)])
+                    .expect("the table has an entry"),
+            },
+        }
     }
 
-    /// The old hardcoded table ended Walking at 434; the arithmetic must agree,
-    /// which proves the `match` was replaceable rather than merely removed.
-    #[test]
-    fn arithmetic_matches_the_old_hardcoded_ranges() {
-        let columns = 61;
-        assert_eq!(frame_index(PetState::Dragged.row(), columns, 0), 61);
-        assert_eq!(frame_index(PetState::Eating.row(), columns, 0), 122);
-        assert_eq!(frame_index(PetState::Idle.row(), columns, 0), 183);
-        assert_eq!(frame_index(PetState::Jumping.row(), columns, 0), 244);
-        assert_eq!(frame_index(PetState::SendingLove.row(), columns, 0), 305);
-        assert_eq!(frame_index(PetState::Sitting.row(), columns, 0), 366);
-        assert_eq!(frame_index(PetState::Walking.row(), columns, 0), 427);
-        assert_eq!(frame_index(PetState::Walking.row(), columns, 7), 434);
-    }
+    const LOOP: Ending = Ending::Timed {
+        min: Duration::ZERO,
+        max: Duration::ZERO,
+    };
 
-    /// A different skin has a different column count; the same row arithmetic
-    /// must follow it. Panda is 2450px wide at 50px frames = 49 columns.
     #[test]
-    fn column_count_comes_from_the_skin() {
-        assert_eq!(frame_index(PetState::Walking.row(), 49, 0), 343);
+    fn frame_rates_outside_the_range_are_rejected() {
+        assert_eq!(Fps::new(0), None);
+        assert!(Fps::new(1).is_some());
+        assert!(Fps::new(30).is_some());
+        assert_eq!(Fps::new(31), None);
     }
 
     #[test]
-    fn loop_wraps_to_start() {
-        let mut c = AnimationCursor::default();
-        // 12 fps => 1 frame per ~83.3ms. Eight frames then wrap.
+    fn index_follows_the_row_and_the_column_count() {
+        let cursor = AnimationCursor {
+            frame: 7,
+            ..default()
+        };
+        assert_eq!(atlas_index(&animation(0, 8, LOOP), 61, &cursor), 7);
+        assert_eq!(atlas_index(&animation(7, 8, LOOP), 61, &cursor), 434);
+        assert_eq!(atlas_index(&animation(7, 8, LOOP), 49, &cursor), 350);
+    }
+
+    #[test]
+    fn a_loop_wraps_to_the_start() {
+        let mut cursor = AnimationCursor::default();
+        let animation = animation(0, 8, LOOP);
         for _ in 0..8 {
-            step_animation(&mut c, 8, 12, Playback::Loop, ms(84));
+            step_animation(&mut cursor, &animation, ms(100));
         }
-        assert_eq!(c.frame, 0);
-        assert!(!c.finished, "looping animations never finish");
+        assert_eq!(cursor.frame, 0);
+        assert!(!cursor.finished, "looping animations never finish");
     }
 
     #[test]
-    fn once_stops_on_last_frame_and_reports_finished() {
-        let mut c = AnimationCursor::default();
-        for _ in 0..50 {
-            step_animation(&mut c, 11, 12, Playback::Once, ms(84));
-        }
-        assert_eq!(c.frame, 10, "stops on the last frame, not past it");
-        assert!(c.finished);
+    fn once_finishes_after_its_last_frame_was_shown() {
+        let mut cursor = AnimationCursor::default();
+        let animation = animation(0, 3, Ending::Played);
+        step_animation(&mut cursor, &animation, ms(299));
+        assert_eq!((cursor.frame, cursor.finished), (2, false));
+        step_animation(&mut cursor, &animation, ms(1));
+        assert_eq!((cursor.frame, cursor.finished), (2, true));
     }
 
     #[test]
-    fn single_frame_state_does_not_advance() {
-        let mut c = AnimationCursor::default();
-        step_animation(&mut c, 1, 12, Playback::Loop, ms(500));
-        assert_eq!(c.frame, 0);
+    fn a_single_frame_played_once_is_shown_for_its_full_time() {
+        let mut cursor = AnimationCursor::default();
+        let animation = animation(0, 1, Ending::Played);
+        step_animation(&mut cursor, &animation, ms(99));
+        assert!(!cursor.finished);
+        step_animation(&mut cursor, &animation, ms(1));
+        assert!(cursor.finished);
     }
 
-    /// One long tick must advance the same as many short ticks covering the
-    /// same span, so a stall drops frames rather than slowing the animation to
-    /// a crawl. Exact counts are not asserted: `1/12` is not representable in
-    /// f32, so the frame boundary lands a few nanoseconds either side.
     #[test]
-    fn a_long_stall_catches_up_rather_than_slowing_down() {
+    fn a_long_stall_catches_up() {
+        let animation = animation(0, 61, LOOP);
         let mut one_tick = AnimationCursor::default();
-        step_animation(&mut one_tick, 61, 12, Playback::Loop, ms(500));
-
+        step_animation(&mut one_tick, &animation, ms(500));
         let mut many_ticks = AnimationCursor::default();
         for _ in 0..10 {
-            step_animation(&mut many_ticks, 61, 12, Playback::Loop, ms(50));
+            step_animation(&mut many_ticks, &animation, ms(50));
         }
-
-        assert_eq!(one_tick.frame, many_ticks.frame);
-        assert!(
-            one_tick.frame >= 5,
-            "expected ~6 frames, got {}",
-            one_tick.frame
-        );
+        assert_eq!(one_tick.frame, 5);
+        assert_eq!(many_ticks.frame, 5);
     }
 
     #[test]
     fn restart_clears_finished() {
-        let mut c = AnimationCursor::default();
-        step_animation(&mut c, 2, 12, Playback::Once, ms(500));
-        assert!(c.finished);
-        c.restart();
-        assert_eq!(c.frame, 0);
-        assert!(!c.finished);
+        let mut cursor = AnimationCursor::default();
+        step_animation(&mut cursor, &animation(0, 2, Ending::Played), ms(500));
+        assert!(cursor.finished);
+        cursor.restart();
+        assert_eq!((cursor.frame, cursor.finished), (0, false));
     }
 }

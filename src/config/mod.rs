@@ -1,8 +1,5 @@
 //! User configuration.
 //!
-//! TOML because this file is hand-edited and comments matter, unlike the skin
-//! manifest which is tool-generated.
-//!
 //! Two types: [`RawConfig`] mirrors the file and is all-optional, [`Config`] is
 //! validated and concrete. Nothing downstream ever sees an unchecked number.
 
@@ -10,17 +7,16 @@ pub mod paths;
 
 use bevy::prelude::*;
 use serde::Deserialize;
-use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 
 use crate::core::input::GestureConfig;
 use crate::core::rng::Seed;
-use crate::skin::SkinSource;
+use crate::kind::PetName;
 
-/// The skin that ships in the binary.
-pub const BUILTIN_SKIN: &str = "koala";
+/// The most pets a config can ask for.
+const MAX_PETS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -36,19 +32,15 @@ pub enum ConfigError {
         #[source]
         source: Box<toml::de::Error>,
     },
-    #[error("pets must be between 1 and 64, got {got}")]
-    PetCount { got: u32 },
+    #[error("pets must list from 1 to {MAX_PETS} names, got {got}")]
+    PetCount { got: usize },
     #[error("scale must be greater than 0 and at most 16, got {got}")]
     Scale { got: f32 },
     #[error("{field} must be greater than zero")]
     NotPositive { field: &'static str },
-    #[error("skin name must not be empty or a path")]
-    SkinName,
+    #[error("`{name}` is not a pet name: use the name of a folder, not a path")]
+    PetName { name: String },
 }
-
-/// How many pets to spawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PetCount(pub NonZeroU8);
 
 /// Sprite scale multiplier.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,8 +67,7 @@ pub struct RawDebug {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawApp {
-    pub skin: Option<String>,
-    pub pets: Option<u32>,
+    pub pets: Option<Vec<String>>,
     pub scale: Option<f32>,
     pub seed: Option<u64>,
 }
@@ -92,8 +83,8 @@ pub struct RawBehavior {
 /// Validated configuration.
 #[derive(Resource, Debug, Clone)]
 pub struct Config {
-    pub skin: String,
-    pub pets: PetCount,
+    /// One name per pet on screen. Never empty.
+    pub pets: Vec<PetName>,
     pub scale: PetScale,
     pub seed: Seed,
     pub click_to_summon: bool,
@@ -105,8 +96,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            skin: BUILTIN_SKIN.to_string(),
-            pets: PetCount(NonZeroU8::new(1).expect("1 is non-zero")),
+            pets: vec![PetName::new("koala").expect("koala is a folder name")],
             scale: PetScale(1.5),
             seed: Seed(0),
             click_to_summon: true,
@@ -122,22 +112,14 @@ impl TryFrom<RawConfig> for Config {
     fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
         let mut config = Config::default();
 
-        if let Some(skin) = raw.app.skin {
-            // A skin is a name inside the skins directory, never a path: this
-            // is what stops a config escaping that directory.
-            if skin.is_empty() || skin.contains(['/', '\\']) || skin.contains("..") {
-                return Err(ConfigError::SkinName);
-            }
-            config.skin = skin;
-        }
-
         if let Some(pets) = raw.app.pets {
-            let count = u8::try_from(pets)
-                .ok()
-                .and_then(NonZeroU8::new)
-                .filter(|n| n.get() <= 64)
-                .ok_or(ConfigError::PetCount { got: pets })?;
-            config.pets = PetCount(count);
+            if !(1..=MAX_PETS).contains(&pets.len()) {
+                return Err(ConfigError::PetCount { got: pets.len() });
+            }
+            config.pets = pets
+                .into_iter()
+                .map(|name| PetName::new(&name).ok_or(ConfigError::PetName { name }))
+                .collect::<Result<_, _>>()?;
         }
 
         if let Some(scale) = raw.app.scale {
@@ -178,24 +160,6 @@ fn positive_millis(
         None => Ok(None),
         Some(0) => Err(ConfigError::NotPositive { field }),
         Some(ms) => Ok(Some(Duration::from_millis(ms))),
-    }
-}
-
-impl Config {
-    /// Where to load this config's skin from.
-    ///
-    /// A user skin directory wins; otherwise the built-in name resolves to the
-    /// embedded skin. An unknown name still resolves to a directory so the
-    /// loader reports a real "not found" rather than silently substituting.
-    pub fn skin_source(&self, skins_dir: &Path) -> SkinSource {
-        let dir = skins_dir.join(&self.skin);
-        if dir.join("skin.ron").is_file() {
-            return SkinSource::Directory(dir);
-        }
-        if self.skin == BUILTIN_SKIN {
-            return SkinSource::Builtin;
-        }
-        SkinSource::Directory(dir)
     }
 }
 
@@ -246,19 +210,22 @@ mod tests {
         Config::try_from(raw)
     }
 
+    fn names(config: &Config) -> Vec<String> {
+        config.pets.iter().map(ToString::to_string).collect()
+    }
+
     #[test]
     fn empty_config_is_all_defaults() {
         let config = parse("").expect("empty is valid");
-        assert_eq!(config.skin, "koala");
-        assert_eq!(config.pets.0.get(), 1);
+        assert_eq!(names(&config), ["koala"]);
         assert_eq!(config.scale.0, 1.5);
         assert!(config.click_to_summon);
     }
 
     #[test]
     fn partial_config_keeps_other_defaults() {
-        let config = parse("[app]\npets = 3\n").expect("valid");
-        assert_eq!(config.pets.0.get(), 3);
+        let config = parse("[app]\npets = [\"finn\"]\n").expect("valid");
+        assert_eq!(names(&config), ["finn"]);
         assert_eq!(config.scale.0, 1.5, "untouched fields keep their default");
     }
 
@@ -267,8 +234,7 @@ mod tests {
         let config = parse(
             r#"
             [app]
-            skin = "panda"
-            pets = 4
+            pets = ["panda", "finn", "finn"]
             scale = 2.0
             seed = 99
 
@@ -279,8 +245,7 @@ mod tests {
             "#,
         )
         .expect("valid");
-        assert_eq!(config.skin, "panda");
-        assert_eq!(config.pets.0.get(), 4);
+        assert_eq!(names(&config), ["panda", "finn", "finn"]);
         assert_eq!(config.scale.0, 2.0);
         assert_eq!(config.seed, Seed(99));
         assert!(!config.click_to_summon);
@@ -301,19 +266,11 @@ mod tests {
     }
 
     #[test]
-    fn zero_pets_is_rejected() {
-        assert!(matches!(
-            parse("[app]\npets = 0\n"),
-            Err(ConfigError::PetCount { got: 0 })
-        ));
-    }
-
-    #[test]
-    fn absurd_pet_count_is_rejected() {
-        assert!(matches!(
-            parse("[app]\npets = 5000\n"),
-            Err(ConfigError::PetCount { .. })
-        ));
+    fn the_number_of_pets_is_limited() {
+        let pets = |count| parse(&format!("[app]\npets = {:?}\n", vec!["koala"; count]));
+        assert!(matches!(pets(0), Err(ConfigError::PetCount { got: 0 })));
+        assert!(pets(64).is_ok());
+        assert!(matches!(pets(65), Err(ConfigError::PetCount { got: 65 })));
     }
 
     #[test]
@@ -338,42 +295,17 @@ mod tests {
         ));
     }
 
-    /// A skin name is a directory entry, never a path, so a config cannot point
-    /// outside the skins directory.
     #[test]
-    fn skin_paths_are_rejected() {
-        for bad in ["../../etc", "a/b", "..", ""] {
-            let text = format!("[app]\nskin = \"{bad}\"\n");
-            assert!(
-                matches!(parse(&text), Err(ConfigError::SkinName)),
-                "should reject {bad:?}"
-            );
-        }
+    fn a_pet_cannot_be_a_path() {
+        assert!(matches!(
+            parse("[app]\npets = [\"koala\", \"../../etc\"]\n"),
+            Err(ConfigError::PetName { name }) if name == "../../etc"
+        ));
     }
 
     #[test]
     fn missing_file_yields_none_not_an_error() {
         let result = load_config(Path::new("/nonexistent/batates/config.toml"));
         assert!(matches!(result, Ok(None)));
-    }
-
-    #[test]
-    fn builtin_name_resolves_to_the_embedded_skin() {
-        let config = Config::default();
-        let source = config.skin_source(Path::new("/nonexistent/skins"));
-        assert_eq!(source, SkinSource::Builtin);
-    }
-
-    #[test]
-    fn a_user_skin_directory_wins() {
-        let skins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/skins");
-        let config = Config {
-            skin: "panda".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(
-            config.skin_source(&skins),
-            SkinSource::Directory(skins.join("panda"))
-        );
     }
 }

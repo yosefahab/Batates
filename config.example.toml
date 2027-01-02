@@ -12,12 +12,10 @@
 # is reported instead of quietly doing nothing.
 
 [app]
-# Skin name. "koala" is built into the binary; any other name is a directory
-# under the skins folder. A name is never a path.
-skin = "koala"
-
-# How many pets to spawn, 1 to 64.
-pets = 1
+# The pets on screen, 1 to 64 names. Repeat a name to get more of that pet.
+# Built in: koala, panda, felix, finn, floyd, frank. Any other name is a folder
+# in your pets folder. A name is never a path.
+pets = ["koala"]
 
 # Sprite scale multiplier.
 scale = 1.5
