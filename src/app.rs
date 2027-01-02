@@ -1,0 +1,182 @@
+//! The running app: the pets, the tray and the clock, without any window.
+//!
+//! A backend in [`crate::platform`] owns the window. It creates an [`App`] once
+//! it knows its [`Surface`], forwards the pointer to it, calls [`App::tick`]
+//! every [`TICK`], and draws [`App::sprites`].
+
+use glam::Vec2;
+use log::{error, warn};
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::config::{self, Config};
+use crate::core::kind::{PetKind, PetName, Sprite};
+use crate::core::rng::PetRng;
+use crate::core::screen::{PetScale, Screen, Surface};
+use crate::core::world::World;
+use crate::kind;
+use crate::shell::folder;
+use crate::shell::quit::{self, QuitFlag};
+use crate::shell::tray::{Command, Tray};
+
+/// The time between two updates.
+pub const TICK: Duration = Duration::from_millis(33);
+
+/// The longest time one update may cover. After a longer pause, such as a
+/// sleeping computer, the pets continue where they were.
+const MAX_STEP: Duration = Duration::from_millis(250);
+
+/// Where the app keeps its files.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub pets: PathBuf,
+}
+
+/// Everything about the running app that does not depend on the platform.
+pub struct App {
+    world: World,
+    scale: PetScale,
+    click_to_summon: bool,
+    paths: Paths,
+    tray: Option<Tray>,
+    quit: QuitFlag,
+    started: Instant,
+    last_tick: Instant,
+}
+
+impl App {
+    /// Creates the pets and the tray icon. Must run on the main thread, after
+    /// the system's user interface was initialized.
+    pub fn new(config: &Config, paths: Paths, surface: Surface) -> Self {
+        let screen = Screen::new(surface, config.scale);
+        let world = World::new(screen, PetRng::from_seed(config.seed), config.double_click);
+        let now = Instant::now();
+        let mut app = Self {
+            world,
+            scale: config.scale,
+            click_to_summon: config.click_to_summon,
+            paths,
+            tray: Tray::new(),
+            quit: quit::listen(),
+            started: now,
+            last_tick: now,
+        };
+        for name in &config.pets {
+            app.add(name);
+        }
+        if app.world.names().next().is_none() {
+            warn!("no pet could be loaded; using the built-in Tato");
+            app.world.add(Arc::new(kind::tato()));
+        }
+        app.refresh_menu();
+        app
+    }
+
+    /// Adapts to a new screen size, floor or scale.
+    pub fn set_surface(&mut self, surface: Surface) {
+        self.world.set_screen(Screen::new(surface, self.scale));
+    }
+
+    /// The main button or a finger went down on the overlay.
+    pub fn press(&mut self, at: Vec2) {
+        self.world.press(at);
+    }
+
+    /// The pointer moved while it was down.
+    pub fn drag(&mut self, to: Vec2) {
+        self.world.drag(to);
+    }
+
+    /// The pointer went up, or the system took it away.
+    pub fn release(&mut self) {
+        self.world.release(self.started.elapsed());
+    }
+
+    /// The user clicked something other than a pet at this x.
+    #[cfg_attr(
+        target_os = "linux",
+        expect(dead_code, reason = "Wayland hides these clicks")
+    )]
+    pub fn click_elsewhere(&mut self, x: f32) {
+        if self.click_to_summon {
+            self.world.summon(x);
+        }
+    }
+
+    /// Moves everything on to the present. Breaks when the app must quit.
+    pub fn tick(&mut self) -> ControlFlow<()> {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).min(MAX_STEP);
+        self.last_tick = now;
+        self.world.tick(dt);
+
+        let commands: Vec<_> = self.tray.iter().flat_map(Tray::commands).collect();
+        for command in commands {
+            self.run(command)?;
+        }
+        if self.quit.raised() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// What to draw now, from back to front.
+    pub fn sprites(&self) -> Vec<Sprite> {
+        self.world.sprites()
+    }
+
+    fn run(&mut self, command: Command) -> ControlFlow<()> {
+        match command {
+            Command::Add(name) => {
+                self.add(&name);
+                self.save_pets();
+            }
+            Command::Remove(name) => {
+                self.world.remove(&name);
+                self.save_pets();
+            }
+            Command::NewPet => match kind::create_starter(&self.paths.pets) {
+                Ok(dir) => folder::show(dir),
+                Err(error) => error!("could not make a new pet: {error}"),
+            },
+            Command::OpenPetsFolder => match std::fs::create_dir_all(&self.paths.pets) {
+                Ok(()) => folder::show(self.paths.pets.clone()),
+                Err(error) => error!("could not create the pets folder: {error}"),
+            },
+            Command::Quit => return ControlFlow::Break(()),
+        }
+        self.refresh_menu();
+        ControlFlow::Continue(())
+    }
+
+    /// Adds a pet, or warns and skips it if it is broken.
+    fn add(&mut self, name: &PetName) {
+        match self.kind(name) {
+            Ok(kind) => self.world.add(kind),
+            Err(error) => warn!("skipped the pet `{name}`: {error}"),
+        }
+    }
+
+    /// Pets of one kind share their pictures.
+    fn kind(&self, name: &PetName) -> Result<Arc<PetKind>, kind::LoadError> {
+        match self.world.kind(name) {
+            Some(kind) => Ok(kind.clone()),
+            None => kind::load(name, &self.paths.pets).map(Arc::new),
+        }
+    }
+
+    fn save_pets(&self) {
+        if let Err(error) = config::save_pets(&self.paths.config, self.world.names()) {
+            error!("could not save the pets to the config: {error}");
+        }
+    }
+
+    fn refresh_menu(&self) {
+        if let Some(tray) = &self.tray {
+            tray.show(&kind::available(&self.paths.pets), self.world.names());
+        }
+    }
+}

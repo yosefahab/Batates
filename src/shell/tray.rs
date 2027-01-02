@@ -1,158 +1,174 @@
 //! The tray icon and its menu.
-//!
-//! This is the app's only visible affordance: the overlay is click-through and
-//! undecorated, so without it there is no way to quit but a signal.
-//!
-//! Menu events arrive on a global channel from the platform's own event loop
-//! rather than through Bevy, so they are polled once per frame.
 
-use bevy::prelude::*;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use log::warn;
+use std::collections::BTreeMap;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::kind::Roster;
-use crate::pet::{DespawnPet, Pet, SpawnPet};
-use crate::shell::shutdown::AppShutdown;
+use crate::config::MAX_PETS;
+use crate::core::kind::PetName;
+use crate::kind::{LoadError, decode_png};
 
-/// The tray icon, kept alive for the process's lifetime.
-///
-/// Dropping it removes the icon, so this must be stored even though nothing
-/// reads it. Held as a non-send resource because the platform handle is not
-/// thread-safe and must stay on the thread that created it.
-pub struct Tray {
-    _icon: TrayIcon,
-    add_pet: String,
-    remove_pet: String,
-    quit: String,
+/// Something the user picked in the menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Add(PetName),
+    Remove(PetName),
+    NewPet,
+    OpenPetsFolder,
+    Quit,
 }
 
-/// Builds the tray icon.
-///
-/// Errors are reported rather than fatal: a missing tray is a degraded
-/// experience, not a broken app, and on Linux it depends on the user running a
-/// StatusNotifierItem host at all.
-pub fn build_tray() -> Option<Tray> {
-    // The Linux backend is built on gtk, but neither initializes it nor runs
-    // its event loop; both are this app's responsibility. Without this, gtk
-    // panics as soon as the menu is built.
-    #[cfg(target_os = "linux")]
-    if let Err(error) = gtk::init() {
-        warn!("could not initialize gtk, so no tray icon will be shown: {error}");
-        return None;
+impl Command {
+    /// The id of the menu item that stands for this command.
+    fn id(&self) -> String {
+        match self {
+            Self::Add(name) => format!("add/{name}"),
+            Self::Remove(name) => format!("remove/{name}"),
+            Self::NewPet => "new".to_string(),
+            Self::OpenPetsFolder => "folder".to_string(),
+            Self::Quit => "quit".to_string(),
+        }
     }
 
-    let add_pet = MenuItem::new("Add pet", true, None);
-    let remove_pet = MenuItem::new("Remove pet", true, None);
-    let quit = MenuItem::new("Quit Batates", true, None);
+    fn from_id(id: &str) -> Option<Self> {
+        match id.split_once('/') {
+            Some(("add", name)) => PetName::new(name).map(Self::Add),
+            Some(("remove", name)) => PetName::new(name).map(Self::Remove),
+            _ => [Self::NewPet, Self::OpenPetsFolder, Self::Quit]
+                .into_iter()
+                .find(|command| command.id() == id),
+        }
+    }
+}
 
-    let menu = Menu::new();
-    let items: [&dyn tray_icon::menu::IsMenuItem; 4] = [
-        &add_pet,
-        &remove_pet,
+/// The tray icon. It disappears when this is dropped.
+pub struct Tray(TrayIcon);
+
+impl Tray {
+    /// Shows the icon, without a menu yet.
+    ///
+    /// A missing tray is only a warning. On Linux it depends on the user
+    /// running a StatusNotifierItem host at all.
+    pub fn new() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = gtk::init() {
+            warn!("could not initialize gtk, so there is no tray icon: {error}");
+            return None;
+        }
+
+        TrayIconBuilder::new()
+            .with_tooltip("Batates")
+            .with_icon(icon())
+            .build()
+            .inspect_err(|error| warn!("could not create the tray icon: {error}"))
+            .ok()
+            .map(Self)
+    }
+
+    /// Replaces the menu with one for these pets.
+    pub fn show<'a>(
+        &self,
+        available: &[(PetName, Result<(), LoadError>)],
+        on_screen: impl Iterator<Item = &'a PetName>,
+    ) {
+        match menu(available, on_screen) {
+            Ok(menu) => self.0.set_menu(Some(Box::new(menu))),
+            Err(error) => warn!("could not build the tray menu: {error}"),
+        }
+    }
+
+    /// The commands picked since the last call.
+    pub fn commands(&self) -> impl Iterator<Item = Command> {
+        // tray-icon leaves gtk's event loop to the app. Without this the menu
+        // neither draws nor reports clicks.
+        #[cfg(target_os = "linux")]
+        while gtk::events_pending() {
+            gtk::main_iteration_do(false);
+        }
+
+        MenuEvent::receiver()
+            .try_iter()
+            .filter_map(|event| Command::from_id(&event.id().0))
+    }
+}
+
+fn menu<'a>(
+    available: &[(PetName, Result<(), LoadError>)],
+    on_screen: impl Iterator<Item = &'a PetName>,
+) -> Result<Menu, tray_icon::menu::Error> {
+    let mut counts = BTreeMap::<&PetName, usize>::new();
+    for name in on_screen {
+        *counts.entry(name).or_default() += 1;
+    }
+    let total: usize = counts.values().sum();
+
+    let add = Submenu::new("Add pet", total < MAX_PETS);
+    for (name, result) in available {
+        add.append(&match result {
+            Ok(()) => item(name.as_str(), &Command::Add(name.clone())),
+            Err(error) => MenuItem::new(label(&format!("{name}: {error}")), false, None),
+        })?;
+    }
+
+    // The last pet stays, because a config must name at least one.
+    let remove = Submenu::new("Remove pet", total > 1);
+    for (name, count) in counts {
+        let text = match count {
+            1 => name.to_string(),
+            n => format!("{name} ({n})"),
+        };
+        remove.append(&item(&text, &Command::Remove(name.clone())))?;
+    }
+
+    Menu::with_items(&[
+        &add,
+        &remove,
         &PredefinedMenuItem::separator(),
-        &quit,
-    ];
-    if let Err(error) = menu.append_items(&items) {
-        warn!("could not build the tray menu: {error}");
-        return None;
-    }
+        &item("Make a new pet", &Command::NewPet),
+        &item("Open pets folder", &Command::OpenPetsFolder),
+        &PredefinedMenuItem::separator(),
+        &item("Quit Batates", &Command::Quit),
+    ])
+}
 
-    let ids = (
-        add_pet.id().0.clone(),
-        remove_pet.id().0.clone(),
-        quit.id().0.clone(),
-    );
+fn item(text: &str, command: &Command) -> MenuItem {
+    MenuItem::with_id(command.id(), label(text), true, None)
+}
 
-    match TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("Batates")
-        .with_icon(tray_icon_image())
-        .build()
-    {
-        Ok(icon) => Some(Tray {
-            _icon: icon,
-            add_pet: ids.0,
-            remove_pet: ids.1,
-            quit: ids.2,
-        }),
-        Err(error) => {
-            warn!("could not create the tray icon: {error}; use --quit to exit");
-            None
+/// Menus read `&` as the mark of a shortcut key, and `&&` as a plain `&`.
+fn label(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+fn icon() -> Icon {
+    let image = decode_png(include_bytes!("../../assets/icon.png"), |_, _| true)
+        .expect("the bundled icon is a valid PNG");
+    Icon::from_rgba(image.rgba, image.width, image.height)
+        .expect("the decoded icon has all its pixels")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_survives_its_menu_id() {
+        let name = PetName::new("My Cat 2").expect("the name is valid");
+        for command in [
+            Command::Add(name.clone()),
+            Command::Remove(name),
+            Command::NewPet,
+            Command::OpenPetsFolder,
+            Command::Quit,
+        ] {
+            assert_eq!(Command::from_id(&command.id()), Some(command));
         }
-    }
-}
-
-/// The tray image, decoded from the icon that ships with the app.
-fn tray_icon_image() -> Icon {
-    const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
-
-    let fallback = || Icon::from_rgba(vec![0; 4], 1, 1).expect("a 1x1 icon is valid");
-
-    let Ok(image) = image_from_png(ICON_PNG) else {
-        warn!("the bundled tray icon could not be decoded");
-        return fallback();
-    };
-    let (rgba, width, height) = image;
-    Icon::from_rgba(rgba, width, height).unwrap_or_else(|error| {
-        warn!("the bundled tray icon is not valid RGBA: {error}");
-        fallback()
-    })
-}
-
-/// Decodes a PNG into raw RGBA using the decoder Bevy already depends on.
-fn image_from_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), ()> {
-    use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
-
-    let image = bevy::image::Image::from_buffer(
-        bytes,
-        ImageType::Extension("png"),
-        CompressedImageFormats::NONE,
-        false,
-        ImageSampler::nearest(),
-        bevy::asset::RenderAssetUsages::MAIN_WORLD,
-    )
-    .map_err(|_| ())?;
-
-    let size = image.size();
-    let data = image.data.ok_or(())?;
-    Ok((data, size.x, size.y))
-}
-
-/// Polls the tray's menu channel and turns clicks into app messages.
-pub fn poll_tray(
-    tray: Option<NonSend<Tray>>,
-    roster: Res<Roster>,
-    pets: Query<Entity, With<Pet>>,
-    mut spawns: MessageWriter<SpawnPet>,
-    mut despawns: MessageWriter<DespawnPet>,
-    mut shutdown: MessageWriter<AppShutdown>,
-) {
-    let Some(tray) = tray else { return };
-
-    // Bevy's event loop is winit's, not gtk's, so gtk's own loop must be
-    // pumped manually or the tray menu never redraws or dispatches clicks.
-    #[cfg(target_os = "linux")]
-    while gtk::events_pending() {
-        gtk::main_iteration_do(false);
+        assert_eq!(Command::from_id("something else"), None);
     }
 
-    while let Ok(event) = MenuEvent::receiver().try_recv() {
-        let id = &event.id().0;
-        if id == &tray.quit {
-            shutdown.write(AppShutdown);
-        } else if id == &tray.add_pet {
-            spawns.write(SpawnPet {
-                kind: roster.0[0].clone(),
-                at: Vec2::ZERO,
-            });
-        } else if id == &tray.remove_pet {
-            // Removing the last pet would leave nothing to interact with, so
-            // keep one alive.
-            if pets.iter().count() > 1
-                && let Some(pet) = pets.iter().next()
-            {
-                despawns.write(DespawnPet { pet });
-            }
-        }
+    #[test]
+    fn the_icon_decodes() {
+        icon();
     }
 }

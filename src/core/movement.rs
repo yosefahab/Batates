@@ -1,10 +1,9 @@
-//! Kinematics, as pure functions.
+//! Walking and falling, as pure functions.
 
-use bevy::prelude::*;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-/// How fast a pet walks, in points per second.
+/// How fast a pet walks, in drawn pixels per second.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WalkSpeed(f32);
 
@@ -17,94 +16,48 @@ impl WalkSpeed {
         Self::RANGE.contains(&speed).then_some(Self(speed))
     }
 
-    pub fn get(self) -> f32 {
-        self.0
+    /// The speed in screen pixels per second. A larger pet takes longer steps,
+    /// so it also moves faster.
+    pub fn on_screen(self, zoom: u32) -> f32 {
+        self.0 * zoom as f32
     }
 }
 
-/// Which way the sprite faces.
-///
-/// Applied via `Sprite::flip_x`, never by negating `Transform::scale`. The old
-/// code set `scale.x = ±1.0`, which both destroyed the configured 1.5 scale and
-/// made the hitbox test unsatisfiable when facing left.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Which way a pet faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Facing {
+    /// The direction that pets are drawn in.
     #[default]
     Right,
     Left,
 }
 
-impl Facing {
-    pub fn flip_x(self) -> bool {
-        self == Facing::Left
-    }
-}
-
-/// Facing from horizontal velocity, with a dead zone so a pet drifting at
-/// near-zero speed does not flicker between directions.
-pub fn facing_from_velocity(vx: f32, current: Facing) -> Facing {
-    const DEAD_ZONE: f32 = 1.0;
-    if vx > DEAD_ZONE {
-        Facing::Right
-    } else if vx < -DEAD_ZONE {
-        Facing::Left
+/// Moves `x` towards `target` without passing it.
+pub fn step_towards(x: f32, target: f32, speed: f32, dt: Duration) -> f32 {
+    let step = speed * dt.as_secs_f32();
+    let distance = target - x;
+    if distance.abs() <= step {
+        target
     } else {
-        current
+        x + step.copysign(distance)
     }
 }
 
-/// Velocity that carries the pet toward `target`, or `None` once it is there.
-///
-/// The final frame is clamped so the pet lands exactly on the target instead of
-/// stepping past it. That matters more than it sounds: an unclamped step
-/// overshoots whenever `speed * dt` exceeds the remaining distance, and the pet
-/// then oscillates around its destination forever, never arriving.
-///
-/// Clamping rather than widening an arrival radius keeps this correct at any
-/// speed and any frame rate, with no threshold to tune. The last frame travels
-/// slower than `speed`, by at most one frame's worth, which is imperceptible.
-pub fn steer_toward(from: Vec2, target: Vec2, speed: f32, dt: Duration) -> Option<Vec2> {
-    let delta = target - from;
-    let distance = delta.length();
-    let seconds = dt.as_secs_f32();
+/// How fast falling pets speed up, in drawn pixels per second squared.
+const GRAVITY: f32 = 1200.0;
 
-    // Already there. Exact equality is reachable because the clamp below lands
-    // precisely on the target.
-    if distance == 0.0 {
-        return None;
-    }
-    // A stopped clock cannot produce movement, and dividing by it would not
-    // either. Report "still travelling" so the walk is not falsely completed.
-    if seconds <= 0.0 || speed <= 0.0 {
-        return Some(Vec2::ZERO);
-    }
-
-    let step = speed * seconds;
-    if step >= distance {
-        // Land exactly on the target this frame.
-        return Some(delta / seconds);
-    }
-    Some(delta / distance * speed)
+/// One step of a fall. Returns the new height and the new speed.
+pub fn step_fall(y: f32, speed: f32, zoom: u32, dt: Duration) -> (f32, f32) {
+    let dt = dt.as_secs_f32();
+    let speed = speed + GRAVITY * zoom as f32 * dt;
+    (y + speed * dt, speed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn facing_has_a_dead_zone() {
-        assert_eq!(facing_from_velocity(50.0, Facing::Left), Facing::Right);
-        assert_eq!(facing_from_velocity(-50.0, Facing::Right), Facing::Left);
-        // Inside the dead zone the previous facing is kept.
-        assert_eq!(facing_from_velocity(0.2, Facing::Left), Facing::Left);
-        assert_eq!(facing_from_velocity(-0.2, Facing::Right), Facing::Right);
-    }
-
-    #[test]
-    fn facing_maps_to_flip_x() {
-        assert!(!Facing::Right.flip_x());
-        assert!(Facing::Left.flip_x());
-    }
+    const TICK: Duration = Duration::from_millis(33);
 
     #[test]
     fn unusable_speeds_are_rejected() {
@@ -115,77 +68,36 @@ mod tests {
         assert!(WalkSpeed::new(1000.0).is_some());
     }
 
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
+    #[test]
+    fn a_larger_pet_covers_more_ground() {
+        let speed = WalkSpeed::new(30.0).expect("30 is a valid speed");
+        assert_eq!(speed.on_screen(2), 60.0);
+        assert_eq!(speed.on_screen(4), 120.0);
     }
 
-    /// Walks `from` to `target` a frame at a time, returning where it stopped
-    /// and how many frames it took.
-    fn walk(from: Vec2, target: Vec2, speed: f32, dt: Duration) -> (Vec2, u32) {
-        let mut position = from;
-        let mut frames = 0;
-        while let Some(velocity) = steer_toward(position, target, speed, dt) {
-            position += velocity * dt.as_secs_f32();
-            frames += 1;
-            assert!(frames < 100_000, "never arrived; stuck at {position:?}");
+    #[test]
+    fn a_walk_ends_exactly_on_its_target() {
+        for target in [-250.0, 3.0, 250.0] {
+            let mut x = 0.0;
+            for _ in 0..1_000 {
+                x = step_towards(x, target, 140.0, TICK);
+            }
+            assert_eq!(x, target);
         }
-        (position, frames)
     }
 
     #[test]
-    fn steering_reports_a_velocity_while_travelling() {
-        let v =
-            steer_toward(Vec2::ZERO, Vec2::new(100.0, 0.0), 60.0, ms(16)).expect("still walking");
-        assert!((v - Vec2::new(60.0, 0.0)).length() < 1e-4, "{v:?}");
+    fn a_walk_never_overshoots() {
+        assert_eq!(step_towards(0.0, 5.0, 1_000.0, TICK), 5.0);
+        assert_eq!(step_towards(0.0, -5.0, 1_000.0, TICK), -5.0);
     }
 
     #[test]
-    fn steering_lands_exactly_on_the_target() {
-        let target = Vec2::new(100.0, 40.0);
-        let (end, _) = walk(Vec2::ZERO, target, 140.0, ms(16));
-        assert_eq!(end, target, "must land exactly, not merely close");
-    }
-
-    /// A very slow pet must still reach its target rather than stopping short.
-    /// This is what a fixed arrival threshold got wrong: at 3 px/s and 60 fps a
-    /// frame covers 0.05 px, far below any sensible fixed radius.
-    #[test]
-    fn a_very_slow_pet_still_arrives_exactly() {
-        let target = Vec2::new(5.0, 0.0);
-        let (end, frames) = walk(Vec2::ZERO, target, 3.0, ms(16));
-        assert_eq!(end, target);
-        assert!(frames > 50, "expected a slow crawl, took {frames} frames");
-    }
-
-    #[test]
-    fn a_stopped_clock_does_not_complete_the_walk() {
-        let v = steer_toward(Vec2::ZERO, Vec2::new(10.0, 0.0), 140.0, Duration::ZERO);
-        assert_eq!(v, Some(Vec2::ZERO), "no movement, but not arrived either");
-    }
-
-    #[test]
-    fn zero_speed_does_not_complete_the_walk() {
-        let v = steer_toward(Vec2::ZERO, Vec2::new(10.0, 0.0), 0.0, ms(16));
-        assert_eq!(v, Some(Vec2::ZERO));
-    }
-
-    /// Regression test for the pet circling its target forever: at 140 px/s and
-    /// 60 fps a step is 2.33 px, which a fixed 2 px arrival radius never caught.
-    #[test]
-    fn a_fast_pet_arrives_rather_than_oscillating() {
-        let target = Vec2::new(100.0, 0.0);
-        let (end, _) = walk(Vec2::ZERO, target, 140.0, ms(16));
-        assert_eq!(end, target);
-    }
-
-    /// Arrival must not depend on frame rate: the same journey ends in the same
-    /// place whether it is simulated in long frames or short ones.
-    #[test]
-    fn arrival_is_frame_rate_independent() {
-        let target = Vec2::new(250.0, -80.0);
-        for dt in [ms(4), ms(16), ms(33), ms(100)] {
-            let (end, _) = walk(Vec2::ZERO, target, 140.0, dt);
-            assert_eq!(end, target, "failed at dt {dt:?}");
-        }
+    fn a_fall_speeds_up() {
+        let (y1, speed1) = step_fall(0.0, 0.0, 2, TICK);
+        let (y2, speed2) = step_fall(y1, speed1, 2, TICK);
+        assert!(y1 > 0.0);
+        assert!(y2 - y1 > y1);
+        assert!(speed2 > speed1);
     }
 }

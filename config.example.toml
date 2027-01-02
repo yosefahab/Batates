@@ -12,13 +12,13 @@
 # is reported instead of quietly doing nothing.
 
 [app]
-# The pets on screen, 1 to 64 names. Repeat a name to get more of that pet.
+# The pets on screen, 1 to 64 names. The tray menu changes this line. Repeat a name to get more of that pet.
 # Built in: tato, felix, finn, floyd, frank. Any other name is a folder
 # in your pets folder. A name is never a path.
 pets = ["tato"]
 
-# Sprite scale multiplier.
-scale = 1.5
+# How big the pets are: a whole number from 1 to 8.
+scale = 2
 
 # 0 draws randomness from the OS. Any other value makes a run reproducible,
 # which is useful for reporting a bug.
@@ -32,12 +32,3 @@ click_to_summon = true
 
 # Two clicks closer together than this count as a double click.
 double_click_ms = 250
-
-# Holding longer than this turns a click into a drag.
-drag_threshold_ms = 125
-
-[debug]
-# Draws each pet's clickable box in green and the cursor the app believes in
-# as a red crosshair. Turn this on if clicking the pet does not work: a gap
-# between the crosshair and your real pointer is a coordinate bug.
-overlay = false

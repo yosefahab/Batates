@@ -1,0 +1,36 @@
+# A starter pet. Copy this folder, rename it, and draw over the images.
+# SPDX-License-Identifier: CC0-1.0 (public domain: use it for anything)
+#
+# Each animation is one image with the same name: idle.png, walk.png, drag.png.
+# An image is a row of 96x96 frames, played from left to right.
+# Draw your pet facing right, with its feet on the bottom edge.
+
+# Frames per second, from 1 to 30.
+fps = 8
+
+[animations.idle]
+fps = 4
+# Plays for 3 to 8 seconds, picked at random.
+duration = [3, 8]
+# What can come next. A bigger number is picked more often.
+next = { walk = 2, idle = 1 }
+
+[animations.walk]
+# A speed makes the pet walk, in pixels of your drawing per second.
+# If the feet slide, change it: pixels a foot moves back per frame, times fps.
+speed = 32
+next = { idle = 1 }
+
+# Plays while you hold the pet, so it needs no ending and no next.
+[animations.drag]
+
+# To add an animation, add an image and a section like these. It can also end
+# after one play: write `once = true` in place of `duration` or `speed`.
+
+# Which animation starts when something happens.
+[on]
+start = "idle"
+drag = "drag"
+drop = "idle"
+click = "idle"
+summon = "walk"

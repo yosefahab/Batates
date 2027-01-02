@@ -3,10 +3,10 @@
 //! [`parse`] is the boundary where untrusted file contents become a validated
 //! [`Behaviour`]. Nothing behind it has to check a pet again.
 
-use bevy::math::UVec2;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -14,6 +14,7 @@ use crate::core::animation::Fps;
 use crate::core::behaviour::{
     Animation, AnimationId, Behaviour, Ending, Exit, Reactions, WeightedTable,
 };
+use crate::core::kind::Strip;
 use crate::core::movement::WalkSpeed;
 
 const DEFAULT_FPS: u32 = 12;
@@ -21,21 +22,11 @@ const DEFAULT_FPS: u32 = 12;
 /// How long an animation loops when it names no ending, in seconds.
 const DEFAULT_DURATION: (f32, f32) = (3.0, 10.0);
 
-/// The longest sheet side that every supported GPU can hold as one texture.
-const MAX_SHEET_SIDE: u32 = 8192;
-
 /// A rule of `pet.toml` that a file breaks.
 #[derive(Debug, Error)]
 pub enum ManifestError {
     #[error("{0}")]
     Parse(#[from] Box<toml::de::Error>),
-    #[error("the sheet is {}x{} pixels, but a side can be at most {MAX_SHEET_SIDE}", .sheet.x, .sheet.y)]
-    SheetTooLarge { sheet: UVec2 },
-    #[error(
-        "the sheet is {}x{} pixels, which does not divide evenly into frames of {}x{}",
-        .sheet.x, .sheet.y, .frame.x, .frame.y
-    )]
-    SheetGrid { sheet: UVec2, frame: UVec2 },
     #[error("fps must be from 1 to {}, got {fps}", Fps::MAX)]
     Fps { fps: u32 },
     #[error("animation `{animation}`: {fault}")]
@@ -56,10 +47,6 @@ pub enum ManifestError {
 pub enum AnimationFault {
     #[error("a name can only use lowercase letters, digits and `_`")]
     Name,
-    #[error("row is {row}, but the sheet's last row is {last}")]
-    Row { row: u32, last: u32 },
-    #[error("frames must be from 1 to the sheet's {columns} columns, got {frames}")]
-    Frames { frames: u32, columns: u32 },
     #[error("fps must be from 1 to {}, got {fps}", Fps::MAX)]
     Fps { fps: u32 },
     #[error("use only one of `duration`, `once` and `speed`")]
@@ -102,7 +89,6 @@ pub enum EventFault {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPet {
-    frame_size: [u32; 2],
     fps: Option<u32>,
     animations: BTreeMap<String, RawAnimation>,
     on: RawReactions,
@@ -111,8 +97,6 @@ struct RawPet {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAnimation {
-    row: u32,
-    frames: u32,
     fps: Option<u32>,
     duration: Option<(f32, f32)>,
     #[serde(default)]
@@ -132,38 +116,19 @@ struct RawReactions {
     summon: Option<String>,
 }
 
-/// The frame grid of a sprite sheet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SheetGrid {
-    pub frame_size: UVec2,
-    pub columns: u32,
-    pub rows: u32,
-}
-
-impl SheetGrid {
-    fn new(sheet: UVec2, frame: UVec2) -> Result<Self, ManifestError> {
-        if sheet.max_element() > MAX_SHEET_SIDE {
-            return Err(ManifestError::SheetTooLarge { sheet });
-        }
-        if frame.min_element() == 0 || sheet % frame != UVec2::ZERO {
-            return Err(ManifestError::SheetGrid { sheet, frame });
-        }
-        let cells = sheet / frame;
-        Ok(Self {
-            frame_size: frame,
-            columns: cells.x,
-            rows: cells.y,
-        })
-    }
-}
-
-/// Validates the text of a `pet.toml` against the pixel size of its sheet.
-pub fn parse(text: &str, sheet: UVec2) -> Result<(SheetGrid, Behaviour), ManifestError> {
-    let raw: RawPet = toml::from_str(text).map_err(Box::new)?;
-    let grid = SheetGrid::new(sheet, UVec2::from_array(raw.frame_size))?;
+/// Validates the text of a `pet.toml`.
+///
+/// `load_strip` finds the pictures of an animation by its name. It is only
+/// called with names that are safe to use as a file name. The strips come back
+/// in the order of [`Behaviour::animations`].
+pub fn parse<E: From<ManifestError>>(
+    text: &str,
+    mut load_strip: impl FnMut(&str) -> Result<Strip, E>,
+) -> Result<(Behaviour, Vec<Arc<Strip>>), E> {
+    let raw: RawPet = toml::from_str(text).map_err(|error| ManifestError::from(Box::new(error)))?;
     let default_fps = raw.fps.unwrap_or(DEFAULT_FPS);
     if fps(default_fps).is_none() {
-        return Err(ManifestError::Fps { fps: default_fps });
+        return Err(ManifestError::Fps { fps: default_fps }.into());
     }
 
     let names = Names {
@@ -171,26 +136,29 @@ pub fn parse(text: &str, sheet: UVec2) -> Result<(SheetGrid, Behaviour), Manifes
         drag: &raw.on.drag,
     };
     let reactions = names.reactions(&raw.on)?;
-    let animations = raw
-        .animations
-        .iter()
-        .map(|(name, animation)| {
-            names
-                .animation(name, animation, default_fps, grid)
-                .map_err(|fault| ManifestError::Animation {
-                    animation: name.clone(),
-                    fault,
-                })
-        })
-        .collect::<Result<_, _>>()?;
+    let mut animations = Vec::with_capacity(raw.animations.len());
+    let mut strips = Vec::with_capacity(raw.animations.len());
+    for (name, animation) in &raw.animations {
+        let (fps, exit) = names.rules(name, animation, default_fps).map_err(|fault| {
+            ManifestError::Animation {
+                animation: name.clone(),
+                fault,
+            }
+        })?;
+        let strip = load_strip(name)?;
+        animations.push(Animation {
+            frames: strip.frames(),
+            fps,
+            exit,
+        });
+        strips.push(Arc::new(strip));
+    }
 
-    Ok((
-        grid,
-        Behaviour {
-            animations,
-            reactions,
-        },
-    ))
+    let behaviour = Behaviour {
+        animations,
+        reactions,
+    };
+    Ok((behaviour, strips))
 }
 
 fn fps(fps: u32) -> Option<Fps> {
@@ -243,44 +211,28 @@ impl Names<'_> {
         })
     }
 
-    fn animation(
+    /// Validates everything about an animation except its pictures.
+    fn rules(
         &self,
         name: &str,
         raw: &RawAnimation,
         default_fps: u32,
-        grid: SheetGrid,
-    ) -> Result<Animation, AnimationFault> {
+    ) -> Result<(Fps, Exit), AnimationFault> {
         let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
         if name.is_empty() || !name.chars().all(allowed) {
             return Err(AnimationFault::Name);
         }
-        if raw.row >= grid.rows {
-            return Err(AnimationFault::Row {
-                row: raw.row,
-                last: grid.rows - 1,
-            });
-        }
-        if !(1..=grid.columns).contains(&raw.frames) {
-            return Err(AnimationFault::Frames {
-                frames: raw.frames,
-                columns: grid.columns,
-            });
-        }
         let rate = raw.fps.unwrap_or(default_fps);
-
-        Ok(Animation {
-            row: raw.row,
-            frames: raw.frames,
-            fps: fps(rate).ok_or(AnimationFault::Fps { fps: rate })?,
-            exit: if name == self.drag {
-                release(raw)?
-            } else {
-                Exit::Next {
-                    ending: ending(raw)?,
-                    next: self.next(raw)?,
-                }
-            },
-        })
+        let fps = fps(rate).ok_or(AnimationFault::Fps { fps: rate })?;
+        let exit = if name == self.drag {
+            release(raw)?
+        } else {
+            Exit::Next {
+                ending: ending(raw)?,
+                next: self.next(raw)?,
+            }
+        };
+        Ok((fps, exit))
     }
 
     fn next(&self, raw: &RawAnimation) -> Result<WeightedTable<AnimationId>, AnimationFault> {
@@ -333,44 +285,45 @@ fn ending(raw: &RawAnimation) -> Result<Ending, AnimationFault> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 8 columns and 4 rows of 64x64 frames.
-    const SHEET: UVec2 = UVec2::new(512, 256);
+    use crate::core::kind::CANVAS;
 
     const VALID: &str = r#"
-        frame_size = [64, 64]
+        fps = 12
 
         [animations.idle]
-        row = 0
-        frames = 8
         next = { stroll = 3, wave = 1 }
 
         [animations.stroll]
-        row = 1
-        frames = 8
         speed = 96
         next = { idle = 1 }
 
         [animations.wave]
-        row = 2
-        frames = 4
         fps = 6
         once = true
         next = { idle = 1 }
 
         [animations.panic]
-        row = 3
-        frames = 2
 
         [on]
         start = "idle"
         drag = "panic"
     "#;
 
+    /// Every animation has as many frames as its name has letters.
+    fn parse_text(text: &str) -> Result<Behaviour, ManifestError> {
+        let (behaviour, _) = parse(text, |name| {
+            let frames = name.len() as u32;
+            let bytes = (frames * CANVAS * CANVAS * 4) as usize;
+            let strip = Strip::new(frames * CANVAS, CANVAS, vec![0; bytes]);
+            Ok::<_, ManifestError>(strip.expect("the strip has whole frames"))
+        })?;
+        Ok(behaviour)
+    }
+
     /// Parses [`VALID`] after replacing the first `from` with `to`.
-    fn edited(from: &str, to: &str) -> Result<(SheetGrid, Behaviour), ManifestError> {
+    fn edited(from: &str, to: &str) -> Result<Behaviour, ManifestError> {
         assert!(VALID.contains(from), "{from:?} must occur in VALID");
-        parse(&VALID.replacen(from, to, 1), SHEET)
+        parse_text(&VALID.replacen(from, to, 1))
     }
 
     fn animation_fault(from: &str, to: &str) -> AnimationFault {
@@ -389,8 +342,7 @@ mod tests {
 
     #[test]
     fn a_valid_pet_gets_its_defaults() {
-        let (grid, pet) = parse(VALID, SHEET).expect("the example is valid");
-        assert_eq!((grid.columns, grid.rows), (8, 4));
+        let pet = parse_text(&VALID.replacen("fps = 12", "", 1)).expect("the example is valid");
 
         let on = pet.reactions;
         assert_eq!(on.drop, on.start, "drop falls back to start");
@@ -403,12 +355,12 @@ mod tests {
             Exit::Next { ending: Ending::Timed { min, max }, .. }
                 if min == Duration::from_secs(3) && max == Duration::from_secs(10)
         ));
-        assert!(pet.get(on.drag).is_held());
+        assert_eq!(pet.get(on.drag).exit, Exit::Release);
     }
 
     #[test]
     fn an_animation_can_replace_the_frame_rate_of_its_pet() {
-        let (_, pet) = edited("[64, 64]", "[64, 64]\nfps = 8").expect("fps is valid");
+        let pet = edited("fps = 12", "fps = 8").expect("fps is valid");
         let rates: Vec<_> = pet.animations.iter().map(|a| Some(a.fps)).collect();
         // Sorted by name: idle, panic, stroll, wave.
         assert_eq!(rates, [8, 8, 8, 6].map(Fps::new));
@@ -417,7 +369,7 @@ mod tests {
     #[test]
     fn unknown_settings_are_rejected_everywhere() {
         for (from, to) in [
-            ("frame_size", "colour = 1\nframe_size"),
+            ("fps = 12", "colour = 1"),
             ("speed = 96", "sped = 96"),
             ("start =", "strat = \"idle\"\nstart ="),
         ] {
@@ -440,37 +392,11 @@ mod tests {
     }
 
     #[test]
-    fn the_sheet_must_divide_into_frames() {
-        for bad in ["[60, 64]", "[64, 60]", "[0, 64]", "[1024, 64]"] {
-            assert!(
-                matches!(
-                    edited("[64, 64]", bad),
-                    Err(ManifestError::SheetGrid { .. })
-                ),
-                "{bad}"
-            );
-        }
-        assert!(matches!(
-            parse(VALID, UVec2::new(8256, 256)),
-            Err(ManifestError::SheetTooLarge { .. })
-        ));
-    }
-
-    #[test]
-    fn rows_and_frames_must_be_on_the_sheet() {
-        assert_eq!(
-            animation_fault("row = 3", "row = 4"),
-            AnimationFault::Row { row: 4, last: 3 }
-        );
-        for bad in [0, 9] {
-            assert_eq!(
-                animation_fault("frames = 4", &format!("frames = {bad}")),
-                AnimationFault::Frames {
-                    frames: bad,
-                    columns: 8
-                }
-            );
-        }
+    fn an_animation_has_the_frames_of_its_strip() {
+        let pet = parse_text(VALID).expect("the example is valid");
+        let frames: Vec<_> = pet.animations.iter().map(|a| a.frames).collect();
+        // Sorted by name: idle, panic, stroll, wave.
+        assert_eq!(frames, [4, 5, 6, 4]);
     }
 
     #[test]
@@ -481,7 +407,7 @@ mod tests {
                 AnimationFault::Fps { fps: bad }
             );
             assert!(matches!(
-                edited("[64, 64]", &format!("[64, 64]\nfps = {bad}")),
+                edited("fps = 12", &format!("fps = {bad}")),
                 Err(ManifestError::Fps { .. })
             ));
         }
@@ -529,7 +455,7 @@ mod tests {
             assert_eq!(
                 animation_fault(
                     "[animations.wave]",
-                    &format!("[animations.{bad}]\nrow = 2\nframes = 4\n[animations.wave]")
+                    &format!("[animations.{bad}]\n[animations.wave]")
                 ),
                 AnimationFault::Name,
                 "{bad}"
@@ -575,7 +501,10 @@ mod tests {
             "next = { idle = 1 }",
         ] {
             assert_eq!(
-                animation_fault("frames = 2", &format!("frames = 2\n{extra}")),
+                animation_fault(
+                    "[animations.panic]",
+                    &format!("[animations.panic]\n{extra}")
+                ),
                 AnimationFault::DragEnds,
                 "{extra}"
             );

@@ -5,18 +5,17 @@
 
 pub mod paths;
 
-use bevy::prelude::*;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 
-use crate::core::input::GestureConfig;
+use crate::core::kind::PetName;
 use crate::core::rng::Seed;
-use crate::kind::PetName;
+use crate::core::screen::PetScale;
 
 /// The most pets a config can ask for.
-const MAX_PETS: usize = 64;
+pub const MAX_PETS: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -34,17 +33,13 @@ pub enum ConfigError {
     },
     #[error("pets must list from 1 to {MAX_PETS} names, got {got}")]
     PetCount { got: usize },
-    #[error("scale must be greater than 0 and at most 16, got {got}")]
-    Scale { got: f32 },
+    #[error("scale must be from 1 to {}, got {got}", PetScale::MAX)]
+    Scale { got: u32 },
     #[error("{field} must be greater than zero")]
     NotPositive { field: &'static str },
     #[error("`{name}` is not a pet name: use the name of a folder, not a path")]
     PetName { name: String },
 }
-
-/// Sprite scale multiplier.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PetScale(pub f32);
 
 /// The file as written on disk. Every field optional so a partial config works.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -54,21 +49,13 @@ pub struct RawConfig {
     pub app: RawApp,
     #[serde(default)]
     pub behavior: RawBehavior,
-    #[serde(default)]
-    pub debug: RawDebug,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RawDebug {
-    pub overlay: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawApp {
     pub pets: Option<Vec<String>>,
-    pub scale: Option<f32>,
+    pub scale: Option<u32>,
     pub seed: Option<u64>,
 }
 
@@ -77,31 +64,28 @@ pub struct RawApp {
 pub struct RawBehavior {
     pub click_to_summon: Option<bool>,
     pub double_click_ms: Option<u64>,
-    pub drag_threshold_ms: Option<u64>,
 }
 
 /// Validated configuration.
-#[derive(Resource, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct Config {
     /// One name per pet on screen. Never empty.
     pub pets: Vec<PetName>,
     pub scale: PetScale,
     pub seed: Seed,
     pub click_to_summon: bool,
-    pub gestures: GestureConfig,
-    /// Draws each pet's hitbox and the cursor the app believes in.
-    pub debug_overlay: bool,
+    /// Two clicks closer together than this are a double click.
+    pub double_click: Duration,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             pets: vec![PetName::new("tato").expect("tato is a folder name")],
-            scale: PetScale(1.5),
+            scale: PetScale::new(2).expect("2 is a valid scale"),
             seed: Seed(0),
             click_to_summon: true,
-            gestures: GestureConfig::default(),
-            debug_overlay: false,
+            double_click: Duration::from_millis(250),
         }
     }
 }
@@ -123,10 +107,7 @@ impl TryFrom<RawConfig> for Config {
         }
 
         if let Some(scale) = raw.app.scale {
-            if !(scale.is_finite() && scale > 0.0 && scale <= 16.0) {
-                return Err(ConfigError::Scale { got: scale });
-            }
-            config.scale = PetScale(scale);
+            config.scale = PetScale::new(scale).ok_or(ConfigError::Scale { got: scale })?;
         }
 
         if let Some(seed) = raw.app.seed {
@@ -137,29 +118,16 @@ impl TryFrom<RawConfig> for Config {
             config.click_to_summon = click_to_summon;
         }
 
-        if let Some(overlay) = raw.debug.overlay {
-            config.debug_overlay = overlay;
+        if let Some(ms) = raw.behavior.double_click_ms {
+            if ms == 0 {
+                return Err(ConfigError::NotPositive {
+                    field: "double_click_ms",
+                });
+            }
+            config.double_click = Duration::from_millis(ms);
         }
 
-        config.gestures.double_click =
-            positive_millis(raw.behavior.double_click_ms, "double_click_ms")?
-                .unwrap_or(config.gestures.double_click);
-        config.gestures.drag_threshold =
-            positive_millis(raw.behavior.drag_threshold_ms, "drag_threshold_ms")?
-                .unwrap_or(config.gestures.drag_threshold);
-
         Ok(config)
-    }
-}
-
-fn positive_millis(
-    value: Option<u64>,
-    field: &'static str,
-) -> Result<Option<Duration>, ConfigError> {
-    match value {
-        None => Ok(None),
-        Some(0) => Err(ConfigError::NotPositive { field }),
-        Some(ms) => Ok(Some(Duration::from_millis(ms))),
     }
 }
 
@@ -188,6 +156,57 @@ pub fn load_config(path: &Path) -> Result<Option<Config>, ConfigError> {
     Config::try_from(raw).map(Some)
 }
 
+/// Why the list of pets could not be saved.
+#[derive(Debug, Error)]
+pub enum SaveError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Parse(#[from] toml_edit::TomlError),
+    #[error("`app` is not a table")]
+    AppIsNotATable,
+}
+
+/// Writes the pets on screen to the config file and leaves the rest of the file
+/// as it is. Creates the file if there is none.
+pub fn save_pets<'a>(
+    path: &Path,
+    pets: impl Iterator<Item = &'a PetName>,
+) -> Result<(), SaveError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let text = with_pets(&text, pets)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(std::fs::write(path, text)?)
+}
+
+/// The text of a config file with its list of pets replaced.
+fn with_pets<'a>(text: &str, pets: impl Iterator<Item = &'a PetName>) -> Result<String, SaveError> {
+    let mut document: toml_edit::DocumentMut = text.parse()?;
+    let app = document
+        .entry("app")
+        .or_insert(toml_edit::table())
+        .as_table_like_mut()
+        .ok_or(SaveError::AppIsNotATable)?;
+    let mut list = toml_edit::Value::from(pets.map(PetName::as_str).collect::<toml_edit::Array>());
+    match app.get_mut("pets").and_then(toml_edit::Item::as_value_mut) {
+        Some(old) => {
+            // Keeps a comment that follows the list.
+            *list.decor_mut() = old.decor().clone();
+            *old = list;
+        }
+        None => {
+            app.insert("pets", toml_edit::Item::Value(list));
+        }
+    }
+    Ok(document.to_string())
+}
+
 /// Resolves the config path: `$BATATES_CONFIG` wins, else the platform default.
 ///
 /// Env is read here, at the edge, so nothing deeper depends on ambient state.
@@ -210,6 +229,10 @@ mod tests {
         Config::try_from(raw)
     }
 
+    fn name(name: &str) -> PetName {
+        PetName::new(name).expect("test names are valid")
+    }
+
     fn names(config: &Config) -> Vec<String> {
         config.pets.iter().map(ToString::to_string).collect()
     }
@@ -218,7 +241,7 @@ mod tests {
     fn empty_config_is_all_defaults() {
         let config = parse("").expect("empty is valid");
         assert_eq!(names(&config), ["tato"]);
-        assert_eq!(config.scale.0, 1.5);
+        assert_eq!(Some(config.scale), PetScale::new(2));
         assert!(config.click_to_summon);
     }
 
@@ -226,7 +249,11 @@ mod tests {
     fn partial_config_keeps_other_defaults() {
         let config = parse("[app]\npets = [\"felix\"]\n").expect("valid");
         assert_eq!(names(&config), ["felix"]);
-        assert_eq!(config.scale.0, 1.5, "untouched fields keep their default");
+        assert_eq!(
+            Some(config.scale),
+            PetScale::new(2),
+            "untouched fields keep their default"
+        );
     }
 
     #[test]
@@ -235,21 +262,20 @@ mod tests {
             r#"
             [app]
             pets = ["frank", "finn", "finn"]
-            scale = 2.0
+            scale = 3
             seed = 99
 
             [behavior]
             click_to_summon = false
             double_click_ms = 300
-            drag_threshold_ms = 100
             "#,
         )
         .expect("valid");
         assert_eq!(names(&config), ["frank", "finn", "finn"]);
-        assert_eq!(config.scale.0, 2.0);
+        assert_eq!(Some(config.scale), PetScale::new(3));
         assert_eq!(config.seed, Seed(99));
         assert!(!config.click_to_summon);
-        assert_eq!(config.gestures.double_click, Duration::from_millis(300));
+        assert_eq!(config.double_click, Duration::from_millis(300));
     }
 
     /// A typo must be an error, not a silently ignored default.
@@ -274,14 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn non_positive_scale_is_rejected() {
+    fn the_scale_is_a_small_whole_number() {
+        for bad in [0, 9] {
+            assert!(matches!(
+                parse(&format!("[app]\nscale = {bad}\n")),
+                Err(ConfigError::Scale { got }) if got == bad
+            ));
+        }
         assert!(matches!(
-            parse("[app]\nscale = 0.0\n"),
-            Err(ConfigError::Scale { .. })
-        ));
-        assert!(matches!(
-            parse("[app]\nscale = -2.0\n"),
-            Err(ConfigError::Scale { .. })
+            parse("[app]\nscale = 1.5\n"),
+            Err(ConfigError::Parse { .. })
         ));
     }
 
@@ -301,6 +329,38 @@ mod tests {
             parse("[app]\npets = [\"finn\", \"../../etc\"]\n"),
             Err(ConfigError::PetName { name }) if name == "../../etc"
         ));
+    }
+
+    #[test]
+    fn saving_the_pets_keeps_the_rest_of_the_file() {
+        let names = [name("finn"), name("tato")];
+        let save = |text| with_pets(text, names.iter()).expect("the file is valid");
+        assert_eq!(
+            save("# mine\n[app]\npets = [\"felix\"] # friends\nscale = 3\n"),
+            "# mine\n[app]\npets = [\"finn\", \"tato\"] # friends\nscale = 3\n"
+        );
+        for text in [
+            "",
+            "[app]\nscale = 3\n",
+            "[behavior]\nclick_to_summon = false\n",
+        ] {
+            let saved = parse(&save(text)).expect("the saved file is valid");
+            assert_eq!(saved.pets, names, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_edited_is_not_overwritten() {
+        let pets = [name("finn")];
+        assert!(with_pets("[app", pets.iter()).is_err());
+        assert!(with_pets("app = 1", pets.iter()).is_err());
+    }
+
+    /// The example file claims to show the defaults.
+    #[test]
+    fn the_example_file_holds_the_defaults() {
+        let example = parse(include_str!("../../config.example.toml")).expect("it is valid");
+        assert_eq!(format!("{example:?}"), format!("{:?}", Config::default()));
     }
 
     #[test]

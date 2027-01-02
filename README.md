@@ -1,24 +1,25 @@
 # Batates
 
-Batates is a desktop pet app written in Rust with Bevy.
+Batates puts small animated pets on your desktop. They walk along the bottom of
+the screen, and you can click them, drag them and drop them.
 
 ## Platform support
 
-| Platform        | Status                                            | Interaction |
-| --------------- | ------------------------------------------------- | ----------- |
-| macOS           | Working                                           | Full        |
-| Windows         | Builds and is lint-clean; not yet run on hardware | Full        |
-| Linux (Wayland) | Working on a single output, at scale 1            | Pet-only    |
-| Linux (X11)     | Not supported                                     | -           |
+| Platform        | Status                                          |
+| --------------- | ----------------------------------------------- |
+| macOS           | Supported                                       |
+| Linux (Wayland) | Supported on compositors with `wlr-layer-shell` |
+| Windows         | Experimental: it compiles, but nobody has run it |
+| Linux (X11)     | Not supported                                   |
 
-Interaction comes in two tiers, because the platforms genuinely differ:
+Clicks on a pet go to the pet. Clicks next to it, even in a gap in the drawing,
+go to the window below.
 
-- **Full** - clicking bare desktop sends the nearest pet walking there, as well
-  as hovering, clicking, dragging and double-clicking the pet itself. This needs
-  the global cursor position, which macOS and Windows provide.
-- **Pet-only** - interaction with the pet itself, plus autonomous wandering.
-  Wayland cannot report the pointer outside your own surface, so click-to-summon
-  is impossible there by design, not by omission.
+A click anywhere else calls the nearest pet. This does not work on Linux, because
+Wayland does not tell an app about clicks outside its own window.
+
+The pets live on one screen: the one with the menu bar on macOS, the primary one
+on Windows, and the one the compositor picks on Linux.
 
 ### Why GNOME is unsupported
 
@@ -35,8 +36,7 @@ KDE Plasma 6 (KWin), COSMIC.
 ## Requirements
 
 Rust 1.95 or newer (edition 2024). On Linux, the build also needs these
-development packages (Debian/Ubuntu names, as used in CI): `libwayland-dev`,
-`libxkbcommon-dev`, `libudev-dev`, `libasound2-dev`, `pkg-config`,
+development packages (Debian/Ubuntu names, as used in CI): `pkg-config`,
 `libgtk-3-dev`, `libayatana-appindicator3-dev`, `libxdo-dev`.
 
 ## Running
@@ -62,37 +62,31 @@ Or point at any file with `$BATATES_CONFIG`.
 An unknown key or an invalid value is an error with a line number, not a
 silently ignored setting.
 
-### Debugging interaction
-
-If clicking the pet does not work, turn on the overlay:
-
-```toml
-[debug]
-overlay = true
-```
-
-Green is the clickable box, red is where the app believes your cursor is. A gap
-between the crosshair and your real pointer is a coordinate bug.
-
 ## Pets
 
 Five pets are built in: `tato`, designed by YosefAhab, and the frogs `felix`,
 `finn`, `floyd` and `frank`, drawn by Ray (WAIBU).
-List the ones you want in your [config](#configuration) and restart Batates.
-Repeat a name to get more of that pet:
+Add and remove them from the tray menu, which saves your choice in the
+[config](#configuration). You can also list them there yourself. Repeat a name to
+get more of that pet:
 
 ```toml
 [app]
 pets = ["tato", "finn", "finn"]
 ```
 
-A pet that cannot be loaded is skipped with a warning. If none can be loaded,
-you get Tato.
+A pet that cannot be loaded is skipped. The tray menu shows what is wrong with it.
+If none can be loaded, you get Tato.
 
 ### Make your own
 
-A pet is a folder with a `sheet.png` and a `pet.toml`. The folder's name is the
-pet's name. Put it in the pets folder for your platform:
+1. Pick "Make a new pet" in the tray menu. It copies a simple pet into your pets
+   folder and opens it.
+2. Rename the folder. Its name is the pet's name.
+3. Draw over the images, and change `pet.toml` if you want other animations.
+4. Restart Batates and add your pet from the tray menu.
+
+The pets folder is at:
 
 - macOS: `~/Library/Application Support/com.batates.batates/pets/`
 - Linux: `$XDG_DATA_HOME/batates/pets/` (default `~/.local/share/batates/pets/`)
@@ -100,35 +94,32 @@ pet's name. Put it in the pets folder for your platform:
 
 Your own pet wins over a built-in pet with the same name.
 
-The sheet is a grid of equal frames, with one animation per row. Draw the pet
-facing right; it is flipped when it walks left. You choose the animations, their
-names, and how they follow each other:
+Each animation is one PNG image with the animation's name, such as `idle.png`. It
+is a row of 1 to 64 frames of 96x96 pixels, played from left to right. Most pixel
+art editors can export this as a horizontal strip.
+
+Draw the pet facing right, with its feet on the bottom edge. It is flipped when it
+walks left. Leave the rest of the frame transparent: only what you draw can be
+clicked.
+
+You choose the animations, their names, and how they follow each other:
 
 ```toml
-frame_size = [64, 64]
 fps = 8
 
 [animations.idle]
-row = 0
-frames = 8
 duration = [3, 10]
 next = { stroll = 3, sip_coffee = 1 }
 
 [animations.stroll]
-row = 1
-frames = 8
-speed = 96
+speed = 32
 next = { idle = 1 }
 
 [animations.sip_coffee]
-row = 2
-frames = 6
 once = true
 next = { idle = 1 }
 
 [animations.panic]
-row = 3
-frames = 4
 
 [on]
 start = "idle"
@@ -137,40 +128,33 @@ click = "sip_coffee"
 summon = "stroll"
 ```
 
-| Setting      | Meaning                                                               |
-| ------------ | --------------------------------------------------------------------- |
-| `frame_size` | Width and height of one frame, in pixels                              |
-| `fps`        | Frames per second, 1 to 30, default 12. An animation can set its own  |
-| `row`        | The animation's row on the sheet, counted from 0 at the top           |
-| `frames`     | How many frames the row holds                                         |
-| `next`       | What can follow. An animation with a bigger number is picked more often |
+| Setting | Meaning                                                                 |
+| ------- | ----------------------------------------------------------------------- |
+| `fps`   | Frames per second, 1 to 30, default 12. An animation can set its own    |
+| `next`  | What can follow. An animation with a bigger number is picked more often |
 
 An animation ends in one way, so use only one of these:
 
-| Setting              | The animation ends when                                       |
-| -------------------- | ------------------------------------------------------------- |
-| `duration = [3, 10]` | a random time in this range has passed, in seconds (default)  |
-| `once = true`        | its last frame has played                                     |
-| `speed = 96`         | the pet arrives. This makes it walk, in points per second     |
+| Setting              | The animation ends when                                          |
+| -------------------- | ---------------------------------------------------------------- |
+| `duration = [3, 10]` | a random time in this range has passed, in seconds (default)     |
+| `once = true`        | its last frame has played                                        |
+| `speed = 32`         | the pet arrives. This makes it walk, in drawn pixels per second  |
+
+To keep the feet from sliding, count how many pixels a foot on the ground moves
+back per frame. Multiply that by the frames per second to get the `speed`.
 
 `[on]` says which animation each event starts:
 
-| Event                   | When                                                       |
-| ----------------------- | ---------------------------------------------------------- |
-| `start`                 | the pet appears (required)                                 |
-| `drag`                  | you drag the pet (required). It lasts until you drop it, so it has no ending and no `next` |
-| `drop`                  | you let go. Without it, the `start` animation plays        |
-| `click`, `double_click` | you click the pet. Without them, it does not react         |
-| `summon`                | you click the bare desktop. It needs an animation with `speed` |
+| Event                   | When                                                         |
+| ----------------------- | ------------------------------------------------------------ |
+| `start`                 | the pet appears (required)                                   |
+| `drag`                  | you drag the pet, and while it falls (required). It has no ending and no `next` |
+| `drop`                  | the pet lands. Without it, the `start` animation plays       |
+| `click`, `double_click` | you click the pet. Without them, it does not react           |
+| `summon`                | you click somewhere else. It needs an animation with `speed` |
 
-A pet that could get stuck is rejected at load, and so is a misspelled setting.
-
-To build the sheet and a starter `pet.toml` from a folder of
-`<animation>_<frame>.png` files, you need Python with Pillow:
-
-```sh
-python3 scripts/make_sprite.py <frames-dir> --out <pet-dir>
-```
+A pet that could get stuck is rejected, and so is a misspelled setting.
 
 ## Development
 
@@ -180,34 +164,21 @@ cargo clippy --all-targets
 cargo fmt --all
 ```
 
-The app is structured as Bevy plugins in `src/`. The codebase splits into pure
-logic and plumbing:
+The codebase splits into pure logic and plumbing:
 
-- `src/core/` - gameplay as pure functions. No windowing, no OS calls, no
-  wall-clock time, no `cfg(target_os)`. This is what the tests cover.
-- `src/platform/` - the window and the pointer, one backend per platform.
-- `src/pet.rs` - Bevy systems moving data between the two.
+- `src/core/` - the pets and everything that happens to them. No windowing, no OS
+  calls, no wall-clock time, no `cfg(target_os)`. Most tests cover this.
+- `src/platform/` - the window, the drawing and the pointer, one backend per
+  platform.
+- `src/app.rs` - connects the two with the tray and the config.
 - `src/config/`, `src/kind/` - parsing and validating files into typed values.
-- `src/shell/` - the tray icon, single-instance IPC (`--quit`) and shutdown.
+- `src/shell/` - the tray icon, and the requests to quit.
 
-`packaging/` holds the macOS `Info.plist` and the Linux `.desktop` file, and
-`examples/wayland_transparency_probe.rs` is a standalone probe for the Wayland
-overlay's transparency.
+`packaging/` holds the macOS `Info.plist` and the Linux `.desktop` file.
+`scripts/` holds the programs that draw Tato and the starter pet.
 
 ## Known issues
 
-- The Wayland overlay only spans the first output it binds to; a second
-  monitor is neither covered nor rendered onto.
-- The Wayland overlay does not react to monitor hotplug or resize: its surface
-  is sized once at startup.
-- The Wayland overlay assumes `wl_output` scale 1. A fractionally- or
-  integer-scaled display will render the pet at the wrong size relative to
-  everything else on screen.
-- The Wayland overlay's offscreen render target is always full output
-  resolution, which can fail to allocate under GPU memory pressure (seen in
-  practice with ~600 MiB of VRAM free on a 6 GiB card). A pet overlay does not
-  need a full-resolution buffer; this is unoptimized, not fundamental.
-- The Windows build is compile-checked but has not been run on real hardware.
 - Releases are unsigned. macOS requires
   `xattr -dr com.apple.quarantine /Applications/Batates.app` on first launch.
 
@@ -218,3 +189,6 @@ overlay's transparency.
   [CC BY-NC-ND 4.0](assets/pets/tato/LICENSE): you may share them unchanged and
   for free, with credit to YosefAhab.
 - Felix, Finn, Floyd and Frank are MIT, by Ray (WAIBU).
+- The starter pet and `scripts/draw_starter.py` are
+  [CC0](https://creativecommons.org/publicdomain/zero/1.0/): use them for
+  anything.
