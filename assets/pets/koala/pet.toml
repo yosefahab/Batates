@@ -1,0 +1,55 @@
+frame_size = [50, 50]
+
+[animations.chilling]
+row = 0
+frames = 61
+duration = [4, 12]
+next = { idle = 3, walking = 2, sitting = 1 }
+
+[animations.dragged]
+row = 1
+frames = 8
+
+[animations.eating]
+row = 2
+frames = 24
+once = true
+next = { idle = 2, chilling = 1 }
+
+[animations.idle]
+row = 3
+frames = 38
+duration = [3, 10]
+next = { walking = 3, chilling = 2, sitting = 1, eating = 1 }
+
+[animations.jumping]
+row = 4
+frames = 11
+once = true
+next = { idle = 1 }
+
+[animations.sending_love]
+row = 5
+frames = 61
+once = true
+next = { idle = 1 }
+
+[animations.sitting]
+row = 6
+frames = 1
+duration = [5, 20]
+next = { idle = 2, eating = 1, chilling = 1 }
+
+[animations.walking]
+row = 7
+frames = 8
+speed = 140
+next = { idle = 3, sitting = 1 }
+
+[on]
+start = "chilling"
+drag = "dragged"
+drop = "sitting"
+click = "sending_love"
+double_click = "jumping"
+summon = "walking"

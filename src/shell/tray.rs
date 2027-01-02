@@ -10,6 +10,7 @@ use bevy::prelude::*;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use crate::kind::Roster;
 use crate::pet::{DespawnPet, Pet, SpawnPet};
 use crate::shell::shutdown::AppShutdown;
 
@@ -120,6 +121,7 @@ fn image_from_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), ()> {
 /// Polls the tray's menu channel and turns clicks into app messages.
 pub fn poll_tray(
     tray: Option<NonSend<Tray>>,
+    roster: Res<Roster>,
     pets: Query<Entity, With<Pet>>,
     mut spawns: MessageWriter<SpawnPet>,
     mut despawns: MessageWriter<DespawnPet>,
@@ -139,7 +141,10 @@ pub fn poll_tray(
         if id == &tray.quit {
             shutdown.write(AppShutdown);
         } else if id == &tray.add_pet {
-            spawns.write(SpawnPet { at: Vec2::ZERO });
+            spawns.write(SpawnPet {
+                kind: roster.0[0].clone(),
+                at: Vec2::ZERO,
+            });
         } else if id == &tray.remove_pet {
             // Removing the last pet would leave nothing to interact with, so
             // keep one alive.

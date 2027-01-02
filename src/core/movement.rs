@@ -1,7 +1,26 @@
 //! Kinematics, as pure functions.
 
 use bevy::prelude::*;
+use std::ops::RangeInclusive;
 use std::time::Duration;
+
+/// How fast a pet walks, in points per second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WalkSpeed(f32);
+
+impl WalkSpeed {
+    /// The slowest and the fastest walk a pet may ask for.
+    pub const RANGE: RangeInclusive<f32> = 1.0..=1000.0;
+
+    /// Returns `None` outside [`Self::RANGE`], which includes NaN.
+    pub fn new(speed: f32) -> Option<Self> {
+        Self::RANGE.contains(&speed).then_some(Self(speed))
+    }
+
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
 
 /// Which way the sprite faces.
 ///
@@ -68,18 +87,6 @@ pub fn steer_toward(from: Vec2, target: Vec2, speed: f32, dt: Duration) -> Optio
     Some(delta / distance * speed)
 }
 
-/// How long a walk of `distance` takes at `speed`.
-///
-/// Used to guarantee a walk outlives its journey: a duration drawn without
-/// regard to distance can expire mid-walk and strand the pet short of a spot
-/// the user sent it to.
-pub fn travel_time(distance: f32, speed: f32) -> Duration {
-    if speed <= 0.0 || !distance.is_finite() || distance <= 0.0 {
-        return Duration::ZERO;
-    }
-    Duration::from_secs_f32(distance / speed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +104,15 @@ mod tests {
     fn facing_maps_to_flip_x() {
         assert!(!Facing::Right.flip_x());
         assert!(Facing::Left.flip_x());
+    }
+
+    #[test]
+    fn unusable_speeds_are_rejected() {
+        for bad in [0.0, -5.0, 0.5, 1000.5, f32::INFINITY, f32::NAN] {
+            assert_eq!(WalkSpeed::new(bad), None, "{bad}");
+        }
+        assert!(WalkSpeed::new(1.0).is_some());
+        assert!(WalkSpeed::new(1000.0).is_some());
     }
 
     fn ms(n: u64) -> Duration {
@@ -160,20 +176,6 @@ mod tests {
         let target = Vec2::new(100.0, 0.0);
         let (end, _) = walk(Vec2::ZERO, target, 140.0, ms(16));
         assert_eq!(end, target);
-    }
-
-    #[test]
-    fn travel_time_scales_with_distance_and_speed() {
-        assert_eq!(travel_time(140.0, 140.0), Duration::from_secs(1));
-        assert_eq!(travel_time(280.0, 140.0), Duration::from_secs(2));
-        assert_eq!(travel_time(280.0, 280.0), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn travel_time_is_zero_for_degenerate_input() {
-        assert_eq!(travel_time(100.0, 0.0), Duration::ZERO);
-        assert_eq!(travel_time(0.0, 140.0), Duration::ZERO);
-        assert_eq!(travel_time(f32::NAN, 140.0), Duration::ZERO);
     }
 
     /// Arrival must not depend on frame rate: the same journey ends in the same

@@ -6,6 +6,7 @@
 //! is what makes the bulk of the app unit-testable.
 
 pub mod animation;
+pub mod behaviour;
 pub mod brain;
 pub mod coords;
 pub mod hitbox;
