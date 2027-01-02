@@ -7,14 +7,14 @@ fps = 8
 [animations.idle]
 fps = 6
 duration = [3, 8]
-# The bigger the move, the smaller its number, so he does not wear it out.
-next = { walk = 20, vibe = 12, hello = 4, nap = 3, snack = 3, guitar = 3, sneeze = 2, limbo = 1, run = 1, dash = 2, approach = 1, blow = 1, copter = 1 }
+# He does each big thing about every four minutes.
+next = { walk = 12, vibe = 6, hello = 3, nap = 2, snack = 3, guitar = 3, sneeze = 2, limbo = 2, run = 3, dash = 2, approach = 3, blow = 3, copter = 3 }
 
 [animations.walk]
 fps = 14
 # Three pixels per frame, the same as the foot on the ground, so he does not slide.
 speed = 42
-next = { idle = 14, vibe = 4, trip = 1 }
+next = { idle = 14, vibe = 2, trip = 1 }
 
 [animations.vibe]
 duration = [4, 10]

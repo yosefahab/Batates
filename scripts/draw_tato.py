@@ -625,9 +625,9 @@ def climb(i):
     return Pose(
         side=True,
         lift=4,
-        lean=-2,
-        head=(-8, 1),
-        tilt=-4,
+        lean=-8,  # away from the wall, so there is room for his head
+        head=(0, 1),
+        tilt=-6,
         look=(2, -1),
         hand_l=(near[0], near[1] - 52),
         hand_r=(far[0], far[1] - 52),
