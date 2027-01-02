@@ -3,7 +3,6 @@
 //! Gameplay must never call `rand::random` or read ambient entropy directly:
 //! a seeded run has to reproduce exactly, or the state machine cannot be tested.
 
-use bevy::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::time::Duration;
@@ -16,7 +15,7 @@ pub struct Seed(pub u64);
 ///
 /// ChaCha8 rather than the thread RNG because it is reproducible across
 /// platforms and versions, which `SmallRng` explicitly does not promise.
-#[derive(Resource, Debug)]
+#[derive(Debug)]
 pub struct PetRng(ChaCha8Rng);
 
 impl PetRng {
@@ -42,12 +41,9 @@ impl PetRng {
         lo + Duration::from_secs_f64(self.0.random_range(0.0..=span))
     }
 
-    /// A point uniformly inside `half_extent` of the origin, for wander targets.
-    pub fn point_in(&mut self, half_extent: Vec2) -> Vec2 {
-        Vec2::new(
-            self.0.random_range(-half_extent.x..=half_extent.x),
-            self.0.random_range(-half_extent.y..=half_extent.y),
-        )
+    /// A number uniformly between `lo` and `hi` inclusive.
+    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        self.0.random_range(lo..=hi)
     }
 }
 

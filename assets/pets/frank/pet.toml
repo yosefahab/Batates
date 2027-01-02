@@ -1,61 +1,44 @@
 # Frank by WAIBU, drawn in .pxl
-# pet.toml and sheet.png: Copyright (c) 2026 Ray (WAIBU)
+# pet.toml and all images in this folder: Copyright (c) 2026 Ray (WAIBU)
 # SPDX-License-Identifier: MIT
 
-frame_size = [64, 64]
 fps = 8
 
 [animations.chilling]
-row = 0
-frames = 8
 fps = 5
 duration = [4, 9]
 next = { idle = 3, walking = 2, sitting = 1 }
 
 [animations.dragged]
-row = 1
-frames = 8
 
 [animations.eating]
-row = 2
-frames = 8
 fps = 5
 once = true
 next = { idle = 3, chilling = 2 }
 
 [animations.idle]
-row = 3
-frames = 8
 fps = 3
 duration = [2.8, 6]
 next = { walking = 3, chilling = 5, sitting = 2, eating = 1 }
 
 [animations.jumping]
-row = 4
-frames = 8
 fps = 10
 once = true
 next = { idle = 1 }
 
 [animations.sending_love]
-row = 5
-frames = 8
 fps = 6
 once = true
 next = { idle = 1 }
 
 [animations.sitting]
-row = 6
-frames = 8
 fps = 3
 duration = [3, 8]
 next = { idle = 3, eating = 2, chilling = 2 }
 
 [animations.walking]
-row = 7
-frames = 8
 fps = 10
-speed = 110
+speed = 73.3
 next = { idle = 3, sitting = 2, chilling = 2 }
 
 [on]

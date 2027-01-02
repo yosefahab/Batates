@@ -37,16 +37,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # macos-15 runners ship with far more toolchain than a Rust build
-      # needs (Android SDK, extra simulator runtimes); building two full
-      # release architectures for a Bevy app filled the rest, leaving
-      # hdiutil no room to create the DMG.
-      - name: Free up disk space
-        run: |
-          sudo rm -rf /Users/runner/Library/Android/sdk
-          sudo rm -rf /Users/runner/Library/Developer/CoreSimulator/Profiles/Runtimes
-          df -h /
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -90,8 +80,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          # msvc rather than gnu: it matches the Win32 APIs the pointer module
-          # links against and needs no mingw toolchain.
+          # msvc rather than gnu: it needs no mingw toolchain.
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
 
@@ -127,7 +116,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev \
             pkg-config libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 
       - name: Build

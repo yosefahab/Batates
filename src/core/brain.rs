@@ -1,13 +1,12 @@
 //! Decides which animation a pet plays next.
 
-use bevy::prelude::*;
 use std::time::Duration;
 
 use super::behaviour::{AnimationId, Behaviour, Ending, Exit};
 use super::rng::PetRng;
 
 /// Which animation a pet is in, and how long a timed one has left.
-#[derive(Component, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct PetBrain {
     pub animation: AnimationId,
     /// Counts down during [`Ending::Timed`]. Zero for every other ending.
@@ -31,56 +30,31 @@ impl PetBrain {
     }
 }
 
-/// What the rest of the app reports to the brain each tick.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BrainInput {
-    /// An animation that an event starts now, whatever the pet is doing.
-    pub interrupt: Option<AnimationId>,
-    /// The current animation has played its last frame.
-    pub played: bool,
-    /// The pet has no walk target left.
-    pub arrived: bool,
-}
-
-/// Result of one brain tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrainStep {
-    Stay,
-    Enter(AnimationId),
-}
-
-/// Advances one pet's brain by `dt`.
+/// Advances one pet's brain by `dt` and returns the animation that starts now,
+/// if the current one ended.
 ///
-/// An interrupt always wins. Otherwise only the current animation's own ending
-/// can end it, and a held pet has none.
+/// `played` says that the last frame was shown, and `arrived` that the pet has
+/// no walk target left. Only the current animation's own ending can end it.
 pub fn step_brain(
     brain: &mut PetBrain,
     behaviour: &Behaviour,
-    input: BrainInput,
+    played: bool,
+    arrived: bool,
     dt: Duration,
     rng: &mut PetRng,
-) -> BrainStep {
-    let entered = match (input.interrupt, &behaviour.get(brain.animation).exit) {
-        (Some(animation), _) => animation,
-        (None, Exit::Release) => return BrainStep::Stay,
-        (None, Exit::Next { ending, next }) => {
-            let ended = match ending {
-                Ending::Timed { .. } => {
-                    brain.remaining = brain.remaining.saturating_sub(dt);
-                    brain.remaining.is_zero()
-                }
-                Ending::Played => input.played,
-                Ending::Arrived { .. } => input.arrived,
-            };
-            if !ended {
-                return BrainStep::Stay;
-            }
-            next.pick(rng.roll(next.total()))
-        }
+) -> Option<AnimationId> {
+    let Exit::Next { ending, next } = &behaviour.get(brain.animation).exit else {
+        return None;
     };
-
-    *brain = PetBrain::new(entered, behaviour, rng);
-    BrainStep::Enter(entered)
+    let ended = match ending {
+        Ending::Timed { .. } => {
+            brain.remaining = brain.remaining.saturating_sub(dt);
+            brain.remaining.is_zero()
+        }
+        Ending::Played => played,
+        Ending::Arrived { .. } => arrived,
+    };
+    ended.then(|| next.pick(rng.roll(next.total())))
 }
 
 #[cfg(test)]
@@ -100,7 +74,6 @@ mod tests {
 
     fn behaviour() -> Behaviour {
         let animation = |exit| Animation {
-            row: 0,
             frames: 4,
             fps: Fps::new(12).expect("12 is a valid frame rate"),
             exit,
@@ -141,73 +114,36 @@ mod tests {
         }
     }
 
-    /// Ticks a brain in `start` until it leaves, for at most `ticks` ticks.
-    fn leaves_after(start: AnimationId, input: BrainInput, ticks: u32) -> Option<u32> {
+    /// Ticks a brain in `start` until it leaves, for at most 1000 ticks.
+    fn leaves_after(start: AnimationId, played: bool, arrived: bool) -> Option<u32> {
         let behaviour = behaviour();
         let mut rng = PetRng::from_seed(Seed(1));
         let mut brain = PetBrain::new(start, &behaviour, &mut rng);
-        (1..=ticks)
-            .find(|_| step_brain(&mut brain, &behaviour, input, TICK, &mut rng) != BrainStep::Stay)
+        (1..=1_000)
+            .find(|_| step_brain(&mut brain, &behaviour, played, arrived, TICK, &mut rng).is_some())
     }
-
-    const PLAYED: BrainInput = BrainInput {
-        interrupt: None,
-        played: true,
-        arrived: false,
-    };
-    const ARRIVED: BrainInput = BrainInput {
-        interrupt: None,
-        played: false,
-        arrived: true,
-    };
 
     #[test]
     fn a_timed_animation_ends_on_time_only() {
-        for input in [BrainInput::default(), PLAYED, ARRIVED] {
-            assert_eq!(leaves_after(IDLE, input, 100), Some(20), "{input:?}");
+        for (played, arrived) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(leaves_after(IDLE, played, arrived), Some(20));
         }
     }
 
     #[test]
     fn a_once_animation_ends_on_its_last_frame_only() {
-        assert_eq!(leaves_after(JUMP, PLAYED, 100), Some(1));
-        assert_eq!(leaves_after(JUMP, ARRIVED, 100), None);
+        assert_eq!(leaves_after(JUMP, true, false), Some(1));
+        assert_eq!(leaves_after(JUMP, false, true), None);
     }
 
     #[test]
     fn a_walk_ends_on_arrival_only() {
-        assert_eq!(leaves_after(WALK, ARRIVED, 100), Some(1));
-        assert_eq!(leaves_after(WALK, PLAYED, 100), None);
+        assert_eq!(leaves_after(WALK, false, true), Some(1));
+        assert_eq!(leaves_after(WALK, true, false), None);
     }
 
     #[test]
-    fn a_held_pet_leaves_only_on_an_interrupt() {
-        let everything = BrainInput {
-            interrupt: None,
-            played: true,
-            arrived: true,
-        };
-        assert_eq!(leaves_after(HELD, everything, 1_000), None);
-        let dropped = BrainInput {
-            interrupt: Some(IDLE),
-            ..default()
-        };
-        assert_eq!(leaves_after(HELD, dropped, 1), Some(1));
-    }
-
-    #[test]
-    fn an_interrupt_wins_at_once() {
-        let behaviour = behaviour();
-        let mut rng = PetRng::from_seed(Seed(1));
-        let mut brain = PetBrain::new(IDLE, &behaviour, &mut rng);
-        let input = BrainInput {
-            interrupt: Some(HELD),
-            ..PLAYED
-        };
-        assert_eq!(
-            step_brain(&mut brain, &behaviour, input, TICK, &mut rng),
-            BrainStep::Enter(HELD)
-        );
-        assert_eq!(brain.animation, HELD);
+    fn a_held_pet_never_leaves_by_itself() {
+        assert_eq!(leaves_after(HELD, true, true), None);
     }
 }

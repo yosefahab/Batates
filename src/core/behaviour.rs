@@ -1,7 +1,7 @@
 //! What a pet can do: its animations, how each one ends, and what starts them.
 //!
 //! A pet cannot get stuck. [`Exit`] gives every animation either an ending with
-//! a non-empty choice of what follows, or a release by the pointer.
+//! a non-empty choice of what follows, or a landing after a drag.
 
 use std::num::NonZeroU16;
 use std::time::Duration;
@@ -62,7 +62,7 @@ pub enum Ending {
 /// How a pet leaves an animation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Exit {
-    /// The pointer holds the pet. Only an event ends this.
+    /// The pet is held or falling. It leaves when it lands.
     Release,
     /// The animation ends by itself, then one of `next` starts.
     Next {
@@ -71,10 +71,9 @@ pub enum Exit {
     },
 }
 
-/// One row of the sprite sheet and the rules for playing it.
+/// How one animation plays and how it ends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Animation {
-    pub row: u32,
     /// At least 1.
     pub frames: u32,
     pub fps: Fps,
@@ -103,45 +102,19 @@ impl Animation {
             _ => None,
         }
     }
-
-    /// Whether the pointer owns the pet's position during this animation.
-    pub fn is_held(&self) -> bool {
-        self.exit == Exit::Release
-    }
-}
-
-/// Something that happens to a pet from outside.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PetEvent {
-    Drag,
-    Drop,
-    Click,
-    DoubleClick,
-    Summon,
 }
 
 /// Which animation each event starts. `None` means the pet does not react.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reactions {
     pub start: AnimationId,
+    /// Plays while the pet is held and while it falls.
     pub drag: AnimationId,
+    /// Plays when the pet lands.
     pub drop: AnimationId,
     pub click: Option<AnimationId>,
     pub double_click: Option<AnimationId>,
     pub summon: Option<AnimationId>,
-}
-
-impl Reactions {
-    /// The animation that answers `event`.
-    pub fn to(&self, event: PetEvent) -> Option<AnimationId> {
-        match event {
-            PetEvent::Drag => Some(self.drag),
-            PetEvent::Drop => Some(self.drop),
-            PetEvent::Click => self.click,
-            PetEvent::DoubleClick => self.double_click,
-            PetEvent::Summon => self.summon,
-        }
-    }
 }
 
 /// Everything one kind of pet can do.

@@ -1,8 +1,9 @@
 [package]
 name = "batates"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT"
 
 [package.metadata.bundle]
 name = "batates"
@@ -10,43 +11,55 @@ identifier = "com.batates.app"
 icon = ["assets/icon.ico"]
 
 [dependencies]
-# The curated "2d" collection pulls the sprite render stack, winit, and the
-# platform defaults. Trimming it is deferred until the platform boundary lands,
-# since the Linux backend will need a different feature set than macOS/Windows.
-bevy = { version = "0.19", default-features = false, features = ["2d", "png"] }
+clap = { version = "4.6.6", features = ["derive"] }
+ctrlc = { version = "3.5.2", features = ["termination"] }
+directories = "6"
+env_logger = { version = "0.11", default-features = false }
+glam = "0.30"
+interprocess = "2.4.3"
+log = "0.4"
+png = "0.18"
 # Seeded and injected so behaviour is reproducible in tests.
 rand = "0.9"
 rand_chacha = "0.9"
-thiserror = "2"
-bitflags = "2"
 serde = { version = "1", features = ["derive"] }
+thiserror = "2"
 toml = "0.9"
-directories = "6"
+toml_edit = "0.23"
 tray-icon = "0.24.2"
-ctrlc = { version = "3.5.2", features = ["termination"] }
-interprocess = "2.4.3"
-clap = { version = "4.6.6", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# tray-icon's Linux backend is built on gtk but does not initialize it or run
+# its event loop itself; both are the embedding app's responsibility.
+gtk = "0.18"
+memmap2 = "0.9"
+rustix = { version = "1", features = ["event", "fs"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 codegen-units = 1
 lto = "thin"
-# Keep panic locations: "abort" turned every panic into SIGABRT, which is why
-# quitting from anywhere but the window buttons looked like a crash.
+# Keeps function names in panic messages.
 strip = "debuginfo"
 opt-level = "z"
-
-[profile.dev.package."*"]
-opt-level = 3
-
-[target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = "0.31.15"
-wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
-# tray-icon's Linux backend is built on gtk but does not initialize it or run
-# its event loop itself; both are the embedding app's responsibility.
-gtk = "0.18"
-# Same version Bevy 0.19 vendors, so the surface this backend builds by hand
-# is created with the exact same adapter/device the rest of the renderer uses.
-wgpu = "29.0.4"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-pollster = "0.4"
