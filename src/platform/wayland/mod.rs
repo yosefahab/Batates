@@ -167,12 +167,14 @@ fn connect_and_create_surface() -> WaylandConnection {
 
     connection.display().get_registry(&qh, ());
     // First roundtrip: registry globals arrive and get bound.
-    queue.roundtrip(&mut state).expect("registry roundtrip");
+    queue
+        .roundtrip(&mut state)
+        .expect("the compositor keeps the connection open while it announces its globals");
     // Second roundtrip: the bound output/seat send their own events, and any
     // requests those made (like `wl_seat.get_pointer`) are flushed.
     queue
         .roundtrip(&mut state)
-        .expect("output and seat roundtrip");
+        .expect("the compositor keeps the connection open while it describes its output and seat");
 
     let compositor = state
         .compositor
@@ -208,9 +210,9 @@ fn connect_and_create_surface() -> WaylandConnection {
     surface.commit();
 
     while state.configured_size.is_none() {
-        queue
-            .blocking_dispatch(&mut state)
-            .expect("the compositor to configure the layer surface");
+        queue.blocking_dispatch(&mut state).expect(
+            "the compositor keeps the connection open until it configures the layer surface",
+        );
     }
 
     WaylandConnection {

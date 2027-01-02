@@ -106,7 +106,7 @@ fn prepare_wayland_surface(
                 raw_display_handle: Some(handles.raw_display_handle()),
                 raw_window_handle: handles.raw_window_handle(),
             })
-            .expect("create the wgpu surface from the layer-shell wl_surface")
+            .expect("the raw handles point to the live layer-shell wl_surface")
     };
 
     let capabilities = surface.get_capabilities(render_adapter.0.as_ref());
