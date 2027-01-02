@@ -211,9 +211,13 @@ mod tests {
         use crate::core::rng::{PetRng, Seed};
         use std::time::Duration;
 
-        let panda = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/skins/panda");
-        for source in [SkinSource::Builtin, SkinSource::Directory(panda)] {
-            let table = read_skin(&source).expect("skin parses").table;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/skins");
+        let examples = ["panda", "finn", "felix", "frank", "floyd"]
+            .map(|name| SkinSource::Directory(root.join(name)));
+        for source in std::iter::once(SkinSource::Builtin).chain(examples) {
+            let raw = read_skin(&source).expect("skin parses");
+            let (_, table) = build_skin(raw, &mut Assets::default(), &mut Assets::default())
+                .expect("sheet decodes and matches the manifest");
             for start in PetState::ALL {
                 let mut rng = PetRng::from_seed(Seed(11));
                 let mut brain = PetBrain::new(start, Duration::ZERO);
