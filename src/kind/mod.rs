@@ -58,11 +58,10 @@ macro_rules! builtin_pet {
     };
 }
 
-const KOALA: BuiltinPet = builtin_pet!("koala");
+const TATO: BuiltinPet = builtin_pet!("tato");
 
-const BUILTIN_PETS: [BuiltinPet; 5] = [
-    KOALA,
-    builtin_pet!("panda"),
+const BUILTIN_PETS: [BuiltinPet; 4] = [
+    TATO,
     builtin_pet!("felix"),
     builtin_pet!("floyd"),
     builtin_pet!("frank"),
@@ -108,8 +107,8 @@ pub struct Roster(pub Vec<Arc<PetKind>>);
 
 /// Loads every named pet.
 ///
-/// A broken pet is skipped with a warning, because the others still work. The
-/// koala steps in when none is left.
+/// A broken pet is skipped with a warning, because the others still work. Tato
+/// steps in when none is left.
 pub fn load_roster(
     names: &[PetName],
     pets_dir: &Path,
@@ -129,11 +128,11 @@ pub fn load_roster(
     }
 
     if roster.is_empty() {
-        warn!("no pet could be loaded; using the built-in koala");
-        let name = PetName(KOALA.name.to_string());
-        let koala = build(name, KOALA.manifest, KOALA.sheet, images, layouts)
-            .expect("the built-in koala is valid");
-        roster.push(Arc::new(koala));
+        warn!("no pet could be loaded; using the built-in Tato");
+        let name = PetName(TATO.name.to_string());
+        let tato = build(name, TATO.manifest, TATO.sheet, images, layouts)
+            .expect("the built-in Tato is valid");
+        roster.push(Arc::new(tato));
     }
     Roster(roster)
 }
@@ -240,7 +239,7 @@ mod tests {
         for bad in ["", ".", "..", "../etc", "a/b", "a/", "/", "a\\b"] {
             assert_eq!(PetName::new(bad), None, "{bad:?}");
         }
-        for good in ["koala", "my_cat", "My Cat 2"] {
+        for good in ["floyd", "my_cat", "My Cat 2"] {
             assert!(PetName::new(good).is_some(), "{good:?}");
         }
     }
@@ -284,25 +283,25 @@ mod tests {
 
     #[test]
     fn different_pets_load_together_and_equal_pets_share_one_kind() {
-        let names = [name("koala"), name("floyd"), name("floyd")];
+        let names = [name("felix"), name("floyd"), name("floyd")];
         let pets = roster(&names, &no_pets());
         assert_eq!(pets.len(), 3);
-        assert_ne!(pets[0].frame_size(), pets[1].frame_size());
+        assert_ne!(pets[0].name, pets[1].name);
         assert!(Arc::ptr_eq(&pets[1], &pets[2]));
     }
 
     #[test]
     fn a_broken_pet_does_not_stop_the_others() {
-        let pets = roster(&[name("ghost"), name("floyd")], &no_pets());
+        let pets = roster(&[name("ghost"), name("felix")], &no_pets());
         let names: Vec<_> = pets.iter().map(|kind| kind.name.to_string()).collect();
-        assert_eq!(names, ["floyd"]);
+        assert_eq!(names, ["felix"]);
     }
 
     #[test]
-    fn the_koala_steps_in_when_nothing_loads() {
+    fn tato_steps_in_when_nothing_loads() {
         let pets = roster(&[name("ghost")], &no_pets());
         assert_eq!(pets.len(), 1);
-        assert_eq!(pets[0].name, name("koala"));
+        assert_eq!(pets[0].name, name("tato"));
     }
 
     /// A folder without the two files is an error even for a built-in name,
@@ -310,9 +309,9 @@ mod tests {
     #[test]
     fn a_user_folder_wins_over_a_builtin_pet() {
         let dir = std::env::temp_dir().join(format!("batates-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("koala")).expect("the temp dir is writable");
+        std::fs::create_dir_all(dir.join("floyd")).expect("the temp dir is writable");
         let result = load(
-            &name("koala"),
+            &name("floyd"),
             &dir,
             &mut Assets::default(),
             &mut Assets::default(),
@@ -324,18 +323,18 @@ mod tests {
     #[test]
     fn a_user_folder_loads_from_disk() {
         let result = load(
-            &name("panda"),
+            &name("felix"),
             &repo_pets(),
             &mut Assets::default(),
             &mut Assets::default(),
         );
-        assert_eq!(result.expect("the repo's panda is valid").grid.columns, 49);
+        assert_eq!(result.expect("the repo's Felix is valid").grid.columns, 8);
     }
 
     #[test]
     fn a_damaged_image_is_reported_as_an_image() {
         assert!(matches!(
-            try_build(KOALA.manifest, b"not a png"),
+            try_build(TATO.manifest, b"not a png"),
             Err(LoadError::Image(_))
         ));
     }

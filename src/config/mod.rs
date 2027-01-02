@@ -96,7 +96,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            pets: vec![PetName::new("koala").expect("koala is a folder name")],
+            pets: vec![PetName::new("tato").expect("tato is a folder name")],
             scale: PetScale(1.5),
             seed: Seed(0),
             click_to_summon: true,
@@ -217,15 +217,15 @@ mod tests {
     #[test]
     fn empty_config_is_all_defaults() {
         let config = parse("").expect("empty is valid");
-        assert_eq!(names(&config), ["koala"]);
+        assert_eq!(names(&config), ["tato"]);
         assert_eq!(config.scale.0, 1.5);
         assert!(config.click_to_summon);
     }
 
     #[test]
     fn partial_config_keeps_other_defaults() {
-        let config = parse("[app]\npets = [\"floyd\"]\n").expect("valid");
-        assert_eq!(names(&config), ["floyd"]);
+        let config = parse("[app]\npets = [\"felix\"]\n").expect("valid");
+        assert_eq!(names(&config), ["felix"]);
         assert_eq!(config.scale.0, 1.5, "untouched fields keep their default");
     }
 
@@ -234,7 +234,7 @@ mod tests {
         let config = parse(
             r#"
             [app]
-            pets = ["panda", "floyd", "floyd"]
+            pets = ["frank", "floyd", "floyd"]
             scale = 2.0
             seed = 99
 
@@ -245,7 +245,7 @@ mod tests {
             "#,
         )
         .expect("valid");
-        assert_eq!(names(&config), ["panda", "floyd", "floyd"]);
+        assert_eq!(names(&config), ["frank", "floyd", "floyd"]);
         assert_eq!(config.scale.0, 2.0);
         assert_eq!(config.seed, Seed(99));
         assert!(!config.click_to_summon);
@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn the_number_of_pets_is_limited() {
-        let pets = |count| parse(&format!("[app]\npets = {:?}\n", vec!["koala"; count]));
+        let pets = |count| parse(&format!("[app]\npets = {:?}\n", vec!["floyd"; count]));
         assert!(matches!(pets(0), Err(ConfigError::PetCount { got: 0 })));
         assert!(pets(64).is_ok());
         assert!(matches!(pets(65), Err(ConfigError::PetCount { got: 65 })));
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn a_pet_cannot_be_a_path() {
         assert!(matches!(
-            parse("[app]\npets = [\"koala\", \"../../etc\"]\n"),
+            parse("[app]\npets = [\"floyd\", \"../../etc\"]\n"),
             Err(ConfigError::PetName { name }) if name == "../../etc"
         ));
     }

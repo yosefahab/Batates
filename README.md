@@ -76,17 +76,18 @@ between the crosshair and your real pointer is a coordinate bug.
 
 ## Pets
 
-Five pets are built in: `koala`, `panda`, `felix`, `floyd` and `frank`.
+Four pets are built in: `tato`, designed by YosefAhab, and the frogs `felix`,
+`floyd` and `frank`, drawn by Ray (WAIBU).
 List the ones you want in your [config](#configuration) and restart Batates.
 Repeat a name to get more of that pet:
 
 ```toml
 [app]
-pets = ["koala", "floyd", "floyd"]
+pets = ["tato", "floyd", "floyd"]
 ```
 
 A pet that cannot be loaded is skipped with a warning. If none can be loaded,
-you get the koala.
+you get Tato.
 
 ### Make your own
 
