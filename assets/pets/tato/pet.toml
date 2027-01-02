@@ -1,4 +1,5 @@
-# Tato, designed by YosefAhab.
+# Tato by YosefAhab, Copyright (c) 2027 YosefAhab
+# SPDX-License-Identifier: CC-BY-NC-ND-4.0
 # sheet.png is drawn by scripts/draw_tato.py.
 
 frame_size = [64, 88]

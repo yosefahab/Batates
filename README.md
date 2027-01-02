@@ -210,3 +210,11 @@ overlay's transparency.
 - The Windows build is compile-checked but has not been run on real hardware.
 - Releases are unsigned. macOS requires
   `xattr -dr com.apple.quarantine /Applications/Batates.app` on first launch.
+
+## License
+
+- The code is [MIT](LICENSE).
+- Tato, the app icon and `scripts/draw_tato.py` are
+  [CC BY-NC-ND 4.0](assets/pets/tato/LICENSE): you may share them unchanged and
+  for free, with credit to YosefAhab.
+- Felix, Finn, Floyd and Frank are MIT, by Ray (WAIBU).

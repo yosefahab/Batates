@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Tato by YosefAhab, Copyright (c) 2027 YosefAhab
+# SPDX-License-Identifier: CC-BY-NC-ND-4.0
 """Draws Tato, the default pet, and the app icon made from his face.
 
 Tato is a puppet of separate parts. A Pose says how the parts stand, and each
