@@ -15,8 +15,9 @@ the screen, and you can click them, drag them and drop them.
 Clicks on a pet go to the pet. Clicks next to it, even in a gap in the drawing,
 go to the window below.
 
-A click anywhere else calls the nearest pet. This does not work on Linux, because
-Wayland does not tell an app about clicks outside its own window.
+A click anywhere else calls the nearest pet. This does not work with a finger on
+macOS, or at all on Linux: there the system does not tell an app about touches or
+clicks outside its own window.
 
 The pets live on one screen: the one with the menu bar on macOS, the primary one
 on Windows, and the one the compositor picks on Linux.
