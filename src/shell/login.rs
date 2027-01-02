@@ -1,6 +1,6 @@
 //! Starting the app when the user logs in.
 
-pub use platform::{enabled, set};
+pub use platform::{enabled, set, watch};
 
 /// Apple's login items, which the user also sees in System Settings.
 ///
@@ -13,6 +13,8 @@ mod platform {
     use objc2_foundation::{NSBundle, NSError};
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+    use crate::shell::watch::FolderWatch;
+
     fn service() -> Option<Retained<SMAppService>> {
         AnyClass::get(c"SMAppService")?;
         NSBundle::mainBundle().bundleIdentifier()?;
@@ -24,6 +26,11 @@ mod platform {
     pub fn enabled() -> Option<bool> {
         // SAFETY: a plain query.
         service().map(|service| unsafe { service.status() } == SMAppServiceStatus::Enabled)
+    }
+
+    /// Always `None`: macOS does not report changes. The tray menu asks when it opens.
+    pub fn watch() -> Option<FolderWatch> {
+        None
     }
 
     /// Turns starting at login on or off.
@@ -64,6 +71,8 @@ mod platform {
     use std::io;
     use std::path::PathBuf;
 
+    use crate::shell::watch::FolderWatch;
+
     fn file() -> Option<PathBuf> {
         BaseDirs::new().map(|dirs| dirs.config_dir().join("autostart/batates.desktop"))
     }
@@ -72,6 +81,11 @@ mod platform {
     pub fn enabled() -> Option<bool> {
         let text = std::fs::read_to_string(file()?).unwrap_or_default();
         Some(!text.is_empty() && !text.lines().any(|line| line.trim() == "Hidden=true"))
+    }
+
+    /// Reports when the user changes this outside the app.
+    pub fn watch() -> Option<FolderWatch> {
+        FolderWatch::new(&file()?)
     }
 
     /// Turns starting at login on or off.
@@ -131,8 +145,15 @@ mod platform {
 mod platform {
     use std::convert::Infallible;
 
+    use crate::shell::watch::FolderWatch;
+
     /// Always `None`: it cannot be changed here.
     pub fn enabled() -> Option<bool> {
+        None
+    }
+
+    /// Always `None`: nothing can change.
+    pub fn watch() -> Option<FolderWatch> {
         None
     }
 

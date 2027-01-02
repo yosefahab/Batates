@@ -14,7 +14,7 @@ pub struct FolderWatch {
 
 impl FolderWatch {
     /// Watches `dir` and everything in it, even if the user deletes it and makes it
-    /// again.
+    /// again. It can also be a single file.
     ///
     /// Without a watch the app still works, so a problem is only a warning.
     pub fn new(dir: &Path) -> Option<Self> {
@@ -72,6 +72,24 @@ mod tests {
             .is_ok()
         {}
         changed
+    }
+
+    #[test]
+    fn a_single_file_can_be_watched() {
+        let long = Duration::from_secs(10);
+        let root = std::env::temp_dir().join(format!("batates-{}-file", std::process::id()));
+        let file = root.join("batates.desktop");
+        let watch = FolderWatch::new(&file).expect("the temp dir can be watched");
+
+        std::fs::write(&file, "Hidden=false").expect("the temp dir is writable");
+        assert!(changes(&watch, long), "a new file");
+        std::fs::write(&file, "Hidden=true").expect("the temp dir is writable");
+        assert!(changes(&watch, long), "new text");
+        std::fs::remove_file(&file).expect("the file exists");
+        assert!(changes(&watch, long), "the file is gone");
+        std::fs::write(root.join("other.desktop"), "").expect("the temp dir is writable");
+        assert!(!changes(&watch, Duration::from_secs(1)), "another file");
+        std::fs::remove_dir_all(&root).expect("the test created this folder");
     }
 
     #[test]

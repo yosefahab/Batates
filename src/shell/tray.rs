@@ -1,7 +1,9 @@
 //! The tray icon and its menu.
 
 use log::warn;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -9,6 +11,8 @@ use crate::config::MAX_PETS;
 use crate::core::kind::PetName;
 use crate::kind::{LoadError, decode_png};
 use crate::shell::gallery::{Download, Gallery, Shelf};
+#[cfg(target_os = "macos")]
+use crate::shell::login;
 
 /// Something the user picked in the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +21,7 @@ pub enum Command {
     Remove(PetName),
     ClickToSummon(bool),
     Wander(bool),
-    StartAtLogin(bool),
+    ToggleStartAtLogin,
     /// Get the list of shared pets.
     OpenGallery,
     /// Get a shared pet.
@@ -35,7 +39,7 @@ impl Command {
             Self::Remove(name) => format!("remove/{name}"),
             Self::ClickToSummon(on) => format!("click/{on}"),
             Self::Wander(on) => format!("wander/{on}"),
-            Self::StartAtLogin(on) => format!("login/{on}"),
+            Self::ToggleStartAtLogin => "login".to_string(),
             Self::OpenGallery => "gallery".to_string(),
             Self::Download(name) => format!("download/{name}"),
             Self::NewPet => "new".to_string(),
@@ -50,9 +54,9 @@ impl Command {
             Some(("remove", name)) => PetName::new(name).map(Self::Remove),
             Some(("click", on)) => on.parse().ok().map(Self::ClickToSummon),
             Some(("wander", on)) => on.parse().ok().map(Self::Wander),
-            Some(("login", on)) => on.parse().ok().map(Self::StartAtLogin),
             Some(("download", name)) => PetName::new(name).map(Self::Download),
             _ => [
+                Self::ToggleStartAtLogin,
                 Self::OpenGallery,
                 Self::NewPet,
                 Self::OpenPetsFolder,
@@ -73,7 +77,11 @@ pub struct Switches {
 }
 
 /// The tray icon. It disappears when this is dropped.
-pub struct Tray(TrayIcon);
+pub struct Tray {
+    icon: TrayIcon,
+    /// The switch in the current menu.
+    start_at_login: Rc<RefCell<Option<CheckMenuItem>>>,
+}
 
 impl Tray {
     /// Shows the icon, without a menu yet.
@@ -87,13 +95,19 @@ impl Tray {
             return None;
         }
 
-        TrayIconBuilder::new()
+        let icon = TrayIconBuilder::new()
             .with_tooltip("Batates")
             .with_icon(icon())
             .build()
             .inspect_err(|error| warn!("could not create the tray icon: {error}"))
-            .ok()
-            .map(Self)
+            .ok()?;
+        let start_at_login = Rc::default();
+        #[cfg(target_os = "macos")]
+        check_login_when_a_menu_opens(Rc::clone(&start_at_login));
+        Some(Self {
+            icon,
+            start_at_login,
+        })
     }
 
     /// Replaces the menu with one for these pets.
@@ -105,7 +119,10 @@ impl Tray {
         switches: Switches,
     ) {
         match menu(available, on_screen, gallery, switches) {
-            Ok(menu) => self.0.set_menu(Some(Box::new(menu))),
+            Ok((menu, start_at_login)) => {
+                self.icon.set_menu(Some(Box::new(menu)));
+                self.start_at_login.replace(start_at_login);
+            }
             Err(error) => warn!("could not build the tray menu: {error}"),
         }
     }
@@ -141,12 +158,39 @@ impl Tray {
     }
 }
 
+/// Gives the switch its real state each time the user opens the menu.
+///
+/// The user can also change this in System Settings, and macOS does not tell the
+/// app about it.
+#[cfg(target_os = "macos")]
+fn check_login_when_a_menu_opens(switch: Rc<RefCell<Option<CheckMenuItem>>>) {
+    use objc2_app_kit::NSMenuDidBeginTrackingNotification;
+    use objc2_foundation::NSNotificationCenter;
+
+    let on_open = block2::RcBlock::new(move |_| {
+        if let (Some(switch), Some(on)) = (&*switch.borrow(), login::enabled()) {
+            switch.set_checked(on);
+        }
+    });
+    // SAFETY: menus open on the main thread, and without a queue the block runs on
+    // that thread too. The notification center keeps the block until the app quits.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(NSMenuDidBeginTrackingNotification),
+            None,
+            None,
+            &on_open,
+        );
+    }
+}
+
+/// The menu, and its switch for starting at login if it has one.
 fn menu<'a>(
     available: &[(PetName, Result<Vec<String>, LoadError>)],
     on_screen: impl Iterator<Item = &'a PetName>,
     gallery: &Gallery,
     switches: Switches,
-) -> Result<Menu, tray_icon::menu::Error> {
+) -> Result<(Menu, Option<CheckMenuItem>), tray_icon::menu::Error> {
     let mut counts = BTreeMap::<&PetName, usize>::new();
     for name in on_screen {
         *counts.entry(name).or_default() += 1;
@@ -196,22 +240,24 @@ fn menu<'a>(
             Command::Wander as fn(bool) -> Command,
         ),
         ("Follow my clicks", click, Command::ClickToSummon),
-        (
-            "Start at login",
-            switches.start_at_login,
-            Command::StartAtLogin,
-        ),
     ] {
         if let Some(on) = on {
             let id = command(!on).id();
             menu.append(&CheckMenuItem::with_id(id, text, true, on, None))?;
         }
     }
+    let start_at_login = switches.start_at_login.map(|on| {
+        let id = Command::ToggleStartAtLogin.id();
+        CheckMenuItem::with_id(id, "Start at login", true, on, None)
+    });
+    if let Some(switch) = &start_at_login {
+        menu.append(switch)?;
+    }
     menu.append_items(&[
         &PredefinedMenuItem::separator(),
         &item("Quit Batates", &Command::Quit),
     ])?;
-    Ok(menu)
+    Ok((menu, start_at_login))
 }
 
 /// The shared pets that the user does not have yet. The list loads when the user
@@ -281,7 +327,7 @@ mod tests {
             Command::OpenGallery,
             Command::ClickToSummon(true),
             Command::Wander(false),
-            Command::StartAtLogin(true),
+            Command::ToggleStartAtLogin,
             Command::NewPet,
             Command::OpenPetsFolder,
             Command::Quit,
