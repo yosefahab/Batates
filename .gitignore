@@ -1,13 +1,19 @@
-build/
-target/
-releases/
+# Build output
+/target/
+
+# Release packaging
+/dist/
+/releases/
+/batates-*.dmg
+/batates-*.zip
+/batates-*.tar.gz
+
+# Local agent config
+.claude/
+
+# Editors
+.idea/
+.vscode/
 
 # macOS
 .DS_Store
-**/.DS_Store
-
-# Local agent/editor config
-CLAUDE.md
-.claude/
-.vscode/
-.idea/
