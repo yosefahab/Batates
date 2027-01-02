@@ -41,6 +41,8 @@ impl fmt::Display for PetName {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Strip {
     frames: u32,
+    /// See [`Strip::reach`].
+    reach: i32,
     /// RGBA with straight alpha, row by row across the whole strip.
     rgba: Vec<u8>,
 }
@@ -59,10 +61,26 @@ impl Strip {
     /// Returns `None` unless the size [`fits`](Self::fits) and `rgba` is complete.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
         let complete = || rgba.len() == (width * height * 4) as usize;
-        (Self::fits(width, height) && complete()).then_some(Self {
+        if !(Self::fits(width, height) && complete()) {
+            return None;
+        }
+        let drawn = rgba.iter().skip(3).step_by(4).enumerate();
+        let front = drawn
+            .filter(|(_, alpha)| **alpha > 0)
+            .map(|(index, _)| index as i32 % CANVAS as i32 + 1)
+            .max();
+        let middle = CANVAS as i32 / 2;
+        Some(Self {
             frames: width / CANVAS,
+            reach: front.unwrap_or(middle) - middle,
             rgba,
         })
+    }
+
+    /// How many pixels the drawing reaches in front of the middle of the canvas,
+    /// in the frame where it reaches furthest.
+    pub fn reach(&self) -> i32 {
+        self.reach
     }
 
     pub fn frames(&self) -> u32 {
@@ -177,6 +195,13 @@ mod tests {
         }
         assert_eq!(Strip::new(96, 96, vec![0; 3]), None, "missing pixels");
         assert_eq!(strip().frames(), 2);
+    }
+
+    #[test]
+    fn reach_is_measured_from_the_middle_to_the_front() {
+        assert_eq!(strip().reach(), -47, "only its leftmost column is drawn");
+        let full = Strip::new(96, 96, vec![255; 96 * 96 * 4]).expect("it is one frame");
+        assert_eq!(full.reach(), 48);
     }
 
     #[test]

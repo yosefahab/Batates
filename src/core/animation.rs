@@ -72,6 +72,7 @@ mod tests {
         Animation {
             frames,
             fps: Fps::new(10).expect("10 is a valid frame rate"),
+            airborne: false,
             exit: Exit::Next {
                 ending,
                 next: WeightedTable::new(vec![(AnimationId(0), NonZeroU16::MIN)])

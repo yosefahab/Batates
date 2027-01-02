@@ -2,7 +2,7 @@
 
 use log::warn;
 use std::collections::BTreeMap;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::config::MAX_PETS;
@@ -14,6 +14,9 @@ use crate::kind::{LoadError, decode_png};
 pub enum Command {
     Add(PetName),
     Remove(PetName),
+    ClickToSummon(bool),
+    Wander(bool),
+    StartAtLogin(bool),
     NewPet,
     OpenPetsFolder,
     Quit,
@@ -25,6 +28,9 @@ impl Command {
         match self {
             Self::Add(name) => format!("add/{name}"),
             Self::Remove(name) => format!("remove/{name}"),
+            Self::ClickToSummon(on) => format!("click/{on}"),
+            Self::Wander(on) => format!("wander/{on}"),
+            Self::StartAtLogin(on) => format!("login/{on}"),
             Self::NewPet => "new".to_string(),
             Self::OpenPetsFolder => "folder".to_string(),
             Self::Quit => "quit".to_string(),
@@ -35,11 +41,22 @@ impl Command {
         match id.split_once('/') {
             Some(("add", name)) => PetName::new(name).map(Self::Add),
             Some(("remove", name)) => PetName::new(name).map(Self::Remove),
+            Some(("click", on)) => on.parse().ok().map(Self::ClickToSummon),
+            Some(("wander", on)) => on.parse().ok().map(Self::Wander),
+            Some(("login", on)) => on.parse().ok().map(Self::StartAtLogin),
             _ => [Self::NewPet, Self::OpenPetsFolder, Self::Quit]
                 .into_iter()
                 .find(|command| command.id() == id),
         }
     }
+}
+
+/// The switches in the menu. `None` leaves one out, because it does nothing here.
+#[derive(Debug, Clone, Copy)]
+pub struct Switches {
+    pub click_to_summon: Option<bool>,
+    pub wander: bool,
+    pub start_at_login: Option<bool>,
 }
 
 /// The tray icon. It disappears when this is dropped.
@@ -69,10 +86,11 @@ impl Tray {
     /// Replaces the menu with one for these pets.
     pub fn show<'a>(
         &self,
-        available: &[(PetName, Result<(), LoadError>)],
+        available: &[(PetName, Result<Vec<String>, LoadError>)],
         on_screen: impl Iterator<Item = &'a PetName>,
+        switches: Switches,
     ) {
-        match menu(available, on_screen) {
+        match menu(available, on_screen, switches) {
             Ok(menu) => self.0.set_menu(Some(Box::new(menu))),
             Err(error) => warn!("could not build the tray menu: {error}"),
         }
@@ -94,8 +112,9 @@ impl Tray {
 }
 
 fn menu<'a>(
-    available: &[(PetName, Result<(), LoadError>)],
+    available: &[(PetName, Result<Vec<String>, LoadError>)],
     on_screen: impl Iterator<Item = &'a PetName>,
+    switches: Switches,
 ) -> Result<Menu, tray_icon::menu::Error> {
     let mut counts = BTreeMap::<&PetName, usize>::new();
     for name in on_screen {
@@ -106,7 +125,14 @@ fn menu<'a>(
     let add = Submenu::new("Add pet", total < MAX_PETS);
     for (name, result) in available {
         add.append(&match result {
-            Ok(()) => item(name.as_str(), &Command::Add(name.clone())),
+            Ok(unused) => {
+                let text = match unused.as_slice() {
+                    [] => name.to_string(),
+                    [file] => format!("{name} ({file} is not used)"),
+                    files => format!("{name} ({} are not used)", files.join(", ")),
+                };
+                item(&text, &Command::Add(name.clone()))
+            }
             Err(error) => MenuItem::new(label(&format!("{name}: {error}")), false, None),
         })?;
     }
@@ -121,15 +147,35 @@ fn menu<'a>(
         remove.append(&item(&text, &Command::Remove(name.clone())))?;
     }
 
-    Menu::with_items(&[
-        &add,
-        &remove,
+    let menu = Menu::with_items(&[&add, &remove, &PredefinedMenuItem::separator()])?;
+    let click = switches.click_to_summon;
+    let wander = Some(switches.wander);
+    for (text, on, command) in [
+        (
+            "Come when I click",
+            click,
+            Command::ClickToSummon as fn(bool) -> Command,
+        ),
+        ("Walk around", wander, Command::Wander),
+        (
+            "Start at login",
+            switches.start_at_login,
+            Command::StartAtLogin,
+        ),
+    ] {
+        if let Some(on) = on {
+            let id = command(!on).id();
+            menu.append(&CheckMenuItem::with_id(id, text, true, on, None))?;
+        }
+    }
+    menu.append_items(&[
         &PredefinedMenuItem::separator(),
         &item("Make a new pet", &Command::NewPet),
         &item("Open pets folder", &Command::OpenPetsFolder),
         &PredefinedMenuItem::separator(),
         &item("Quit Batates", &Command::Quit),
-    ])
+    ])?;
+    Ok(menu)
 }
 
 fn item(text: &str, command: &Command) -> MenuItem {
@@ -158,6 +204,9 @@ mod tests {
         for command in [
             Command::Add(name.clone()),
             Command::Remove(name),
+            Command::ClickToSummon(true),
+            Command::Wander(false),
+            Command::StartAtLogin(true),
             Command::NewPet,
             Command::OpenPetsFolder,
             Command::Quit,

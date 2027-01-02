@@ -243,6 +243,8 @@ impl Backend {
         let scale = self.state.scale();
         self.state.size.map(|size| Surface {
             size: size * scale,
+            // The compositor already leaves out the space that panels take.
+            top: 0,
             floor: size.y * scale,
             scale: scale as f32,
             grid: scale,

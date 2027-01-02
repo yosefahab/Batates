@@ -25,10 +25,13 @@ scale = 2
 seed = 0
 
 [behavior]
-# Clicking bare desktop sends the nearest pet walking there.
-# Unavailable on Wayland, which cannot report the cursor outside our own
-# surface; it is ignored there.
+# A click that is not on a pet calls the nearest one. The tray menu changes this.
+# Ignored on Linux, where Wayland does not report clicks outside our own surface.
 click_to_summon = true
+
+# Pets go for walks by themselves. Without it they stay in their place, unless
+# you call or drag them. The tray menu changes this.
+wander = true
 
 # Two clicks closer together than this count as a double click.
 double_click_ms = 250

@@ -19,6 +19,14 @@ A click anywhere else calls the nearest pet. This does not work with a finger on
 macOS, or at all on Linux: there the system does not tell an app about touches or
 clicks outside its own window.
 
+The tray menu has switches for that, for pets that walk around by themselves, and
+for starting Batates at login:
+
+- On macOS this needs version 13 or newer, and the app in your Applications folder.
+- On Linux it uses the XDG autostart folder, which KDE Plasma reads. Sway, Hyprland
+  and other plain compositors do not, so add Batates to their own config there. For
+  Sway that is the line `exec batates`.
+
 The pets live on one screen: the one with the menu bar on macOS, the primary one
 on Windows, and the one the compositor picks on Linux.
 
@@ -141,6 +149,15 @@ An animation ends in one way, so use only one of these:
 | `duration = [3, 10]` | a random time in this range has passed, in seconds (default)     |
 | `once = true`        | its last frame has played                                        |
 | `speed = 32`         | the pet arrives. This makes it walk, in drawn pixels per second  |
+| `rise = 24`          | the pet is at a random height. It goes straight up this fast     |
+
+A walk goes to a random place. Add `to = "edge"` to send it to the left or right
+edge of the screen, until the drawing touches it. The animation that follows touches
+the edge too, so a `rise` after such a walk climbs it.
+
+A pet that has risen falls as soon as an animation starts that is for the floor. It
+plays that animation when it has landed. Add `air = true` to an animation that it can
+also play up there, such as a balloon that pops.
 
 To keep the feet from sliding, count how many pixels a foot on the ground moves
 back per frame. Multiply that by the frames per second to get the `speed`.
@@ -154,8 +171,15 @@ back per frame. Multiply that by the frames per second to get the `speed`.
 | `drop`                  | the pet lands. Without it, the `start` animation plays       |
 | `click`, `double_click` | you click the pet. Without them, it does not react           |
 | `summon`                | you click somewhere else. It needs an animation with `speed` |
+| `meet`                  | the pet comes face to face with another one. It cannot use `speed` or `rise` |
 
-A pet that could get stuck is rejected, and so is a misspelled setting.
+Two pets meet when both have a `meet` animation and one walks up to the other. They
+stop where the furthest points of their drawings touch. Draw the hand 39 pixels
+above the bottom edge, in frames 4 to 6 at 10 frames per second, and it also fits
+Tato's high five. Each pet then waits a minute before it meets another.
+
+A pet that could get stuck is rejected, and so is a misspelled setting. The tray menu
+shows an image that no animation uses.
 
 ## Development
 
@@ -173,7 +197,7 @@ The codebase splits into pure logic and plumbing:
   platform.
 - `src/app.rs` - connects the two with the tray and the config.
 - `src/config/`, `src/kind/` - parsing and validating files into typed values.
-- `src/shell/` - the tray icon, and the requests to quit.
+- `src/shell/` - the tray icon, starting at login, and the requests to quit.
 
 `packaging/` holds the macOS `Info.plist` and the Linux `.desktop` file.
 `scripts/` holds the programs that draw Tato and the starter pet.

@@ -4,7 +4,7 @@
 //! [`Behaviour`]. Nothing behind it has to check a pet again.
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,10 +12,10 @@ use thiserror::Error;
 
 use crate::core::animation::Fps;
 use crate::core::behaviour::{
-    Animation, AnimationId, Behaviour, Ending, Exit, Reactions, WeightedTable,
+    Animation, AnimationId, Behaviour, Destination, Ending, Exit, Reactions, WeightedTable,
 };
 use crate::core::kind::Strip;
-use crate::core::movement::WalkSpeed;
+use crate::core::movement::Speed;
 
 const DEFAULT_FPS: u32 = 12;
 
@@ -49,16 +49,20 @@ pub enum AnimationFault {
     Name,
     #[error("fps must be from 1 to {}, got {fps}", Fps::MAX)]
     Fps { fps: u32 },
-    #[error("use only one of `duration`, `once` and `speed`")]
+    #[error("use only one of `duration`, `once`, `speed` and `rise`")]
     SeveralEndings,
     #[error(
         "duration must be [shortest, longest] in seconds, each from 0.1 to 3600, got [{min}, {max}]"
     )]
     Duration { min: f32, max: f32 },
+    #[error("`to` says where a walk goes, so it needs `speed`")]
+    ToWithoutWalk,
+    #[error("a walking pet is on the floor, so `air` cannot be used with `speed`")]
+    WalkInAir,
     #[error(
-        "speed must be from {} to {}, got {speed}",
-        WalkSpeed::RANGE.start(),
-        WalkSpeed::RANGE.end()
+        "speed and rise must be from {} to {}, got {speed}",
+        Speed::RANGE.start(),
+        Speed::RANGE.end()
     )]
     Speed { speed: f32 },
     #[error("`next` must name at least one animation")]
@@ -69,7 +73,7 @@ pub enum AnimationFault {
     NextIsDrag(String),
     #[error(
         "this is the drag animation, which lasts until the pet is dropped, \
-         so it cannot use `duration`, `once`, `speed` or `next`"
+         so it can only use `fps`"
     )]
     DragEnds,
 }
@@ -83,6 +87,8 @@ pub enum EventFault {
     IsDrag,
     #[error("a summoned pet must walk, so this animation needs `speed`")]
     NotAWalk,
+    #[error("two pets that meet stand still, so this animation cannot use `speed` or `rise`")]
+    Moves,
 }
 
 /// `pet.toml` as written on disk.
@@ -102,7 +108,17 @@ struct RawAnimation {
     #[serde(default)]
     once: bool,
     speed: Option<f32>,
+    to: Option<RawDestination>,
+    rise: Option<f32>,
+    #[serde(default)]
+    air: bool,
     next: Option<BTreeMap<String, NonZeroU16>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawDestination {
+    Edge,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,17 +130,27 @@ struct RawReactions {
     click: Option<String>,
     double_click: Option<String>,
     summon: Option<String>,
+    meet: Option<String>,
+}
+
+/// What [`parse`] makes of a valid file.
+#[derive(Debug)]
+pub struct Parsed {
+    pub behaviour: Behaviour,
+    /// In the order of [`Behaviour::animations`].
+    pub strips: Vec<Arc<Strip>>,
+    /// The names of the animations that something can start.
+    pub used: BTreeSet<String>,
 }
 
 /// Validates the text of a `pet.toml`.
 ///
 /// `load_strip` finds the pictures of an animation by its name. It is only
-/// called with names that are safe to use as a file name. The strips come back
-/// in the order of [`Behaviour::animations`].
+/// called with names that are safe to use as a file name.
 pub fn parse<E: From<ManifestError>>(
     text: &str,
     mut load_strip: impl FnMut(&str) -> Result<Strip, E>,
-) -> Result<(Behaviour, Vec<Arc<Strip>>), E> {
+) -> Result<Parsed, E> {
     let raw: RawPet = toml::from_str(text).map_err(|error| ManifestError::from(Box::new(error)))?;
     let default_fps = raw.fps.unwrap_or(DEFAULT_FPS);
     if fps(default_fps).is_none() {
@@ -149,16 +175,20 @@ pub fn parse<E: From<ManifestError>>(
         animations.push(Animation {
             frames: strip.frames(),
             fps,
+            airborne: animation.air || animation.rise.is_some(),
             exit,
         });
         strips.push(Arc::new(strip));
     }
 
-    let behaviour = Behaviour {
-        animations,
-        reactions,
-    };
-    Ok((behaviour, strips))
+    let behaviour = Behaviour::new(animations, reactions);
+    let names = raw.animations.into_keys().zip(behaviour.used());
+    let used = names.filter_map(|(name, used)| used.then_some(name));
+    Ok(Parsed {
+        used: used.collect(),
+        behaviour,
+        strips,
+    })
 }
 
 fn fps(fps: u32) -> Option<Fps> {
@@ -194,6 +224,10 @@ impl Names<'_> {
             if event == "summon" && self.animations[name].speed.is_none() {
                 return Err(error(EventFault::NotAWalk));
             }
+            let animation = &self.animations[name];
+            if event == "meet" && (animation.speed.is_some() || animation.rise.is_some()) {
+                return Err(error(EventFault::Moves));
+            }
             Ok(id)
         };
         let optional = |event, name: &Option<String>| {
@@ -208,6 +242,7 @@ impl Names<'_> {
             click: optional("click", &on.click)?,
             double_click: optional("double_click", &on.double_click)?,
             summon: optional("summon", &on.summon)?,
+            meet: optional("meet", &on.meet)?,
         })
     }
 
@@ -255,15 +290,31 @@ impl Names<'_> {
 }
 
 fn release(raw: &RawAnimation) -> Result<Exit, AnimationFault> {
-    if raw.duration.is_some() || raw.once || raw.speed.is_some() || raw.next.is_some() {
-        return Err(AnimationFault::DragEnds);
+    match raw {
+        RawAnimation {
+            fps: _,
+            duration: None,
+            once: false,
+            speed: None,
+            to: None,
+            rise: None,
+            air: false,
+            next: None,
+        } => Ok(Exit::Release),
+        _ => Err(AnimationFault::DragEnds),
     }
-    Ok(Exit::Release)
 }
 
 fn ending(raw: &RawAnimation) -> Result<Ending, AnimationFault> {
-    match (raw.duration, raw.once, raw.speed) {
-        (duration, false, None) => {
+    if raw.to.is_some() && raw.speed.is_none() {
+        return Err(AnimationFault::ToWithoutWalk);
+    }
+    if raw.air && raw.speed.is_some() {
+        return Err(AnimationFault::WalkInAir);
+    }
+    let speed = |speed| Speed::new(speed).ok_or(AnimationFault::Speed { speed });
+    match (raw.duration, raw.once, raw.speed, raw.rise) {
+        (duration, false, None, None) => {
             let (min, max) = duration.unwrap_or(DEFAULT_DURATION);
             let allowed = 0.1..=3600.0;
             if !(allowed.contains(&min) && allowed.contains(&max) && min <= max) {
@@ -274,9 +325,16 @@ fn ending(raw: &RawAnimation) -> Result<Ending, AnimationFault> {
                 max: Duration::from_secs_f32(max),
             })
         }
-        (None, true, None) => Ok(Ending::Played),
-        (None, false, Some(speed)) => Ok(Ending::Arrived {
-            speed: WalkSpeed::new(speed).ok_or(AnimationFault::Speed { speed })?,
+        (None, true, None, None) => Ok(Ending::Played),
+        (None, false, Some(walk), None) => Ok(Ending::Arrived {
+            speed: speed(walk)?,
+            to: match raw.to {
+                None => Destination::Anywhere,
+                Some(RawDestination::Edge) => Destination::Edge,
+            },
+        }),
+        (None, false, None, Some(rise)) => Ok(Ending::Risen {
+            speed: speed(rise)?,
         }),
         _ => Err(AnimationFault::SeveralEndings),
     }
@@ -311,13 +369,13 @@ mod tests {
 
     /// Every animation has as many frames as its name has letters.
     fn parse_text(text: &str) -> Result<Behaviour, ManifestError> {
-        let (behaviour, _) = parse(text, |name| {
+        let parsed = parse(text, |name| {
             let frames = name.len() as u32;
             let bytes = (frames * CANVAS * CANVAS * 4) as usize;
             let strip = Strip::new(frames * CANVAS, CANVAS, vec![0; bytes]);
             Ok::<_, ManifestError>(strip.expect("the strip has whole frames"))
         })?;
-        Ok(behaviour)
+        Ok(parsed.behaviour)
     }
 
     /// Parses [`VALID`] after replacing the first `from` with `to`.
@@ -347,6 +405,7 @@ mod tests {
         let on = pet.reactions;
         assert_eq!(on.drop, on.start, "drop falls back to start");
         assert_eq!((on.click, on.double_click, on.summon), (None, None, None));
+        assert_eq!(on.meet, None);
 
         let idle = pet.get(on.start);
         assert_eq!(Some(idle.fps), Fps::new(12));
@@ -361,7 +420,7 @@ mod tests {
     #[test]
     fn an_animation_can_replace_the_frame_rate_of_its_pet() {
         let pet = edited("fps = 12", "fps = 8").expect("fps is valid");
-        let rates: Vec<_> = pet.animations.iter().map(|a| Some(a.fps)).collect();
+        let rates: Vec<_> = pet.animations().iter().map(|a| Some(a.fps)).collect();
         // Sorted by name: idle, panic, stroll, wave.
         assert_eq!(rates, [8, 8, 8, 6].map(Fps::new));
     }
@@ -394,7 +453,7 @@ mod tests {
     #[test]
     fn an_animation_has_the_frames_of_its_strip() {
         let pet = parse_text(VALID).expect("the example is valid");
-        let frames: Vec<_> = pet.animations.iter().map(|a| a.frames).collect();
+        let frames: Vec<_> = pet.animations().iter().map(|a| a.frames).collect();
         // Sorted by name: idle, panic, stroll, wave.
         assert_eq!(frames, [4, 5, 6, 4]);
     }
@@ -441,7 +500,7 @@ mod tests {
 
     #[test]
     fn an_animation_ends_in_one_way() {
-        for extra in ["duration = [1, 2]", "speed = 96"] {
+        for extra in ["duration = [1, 2]", "speed = 96", "rise = 96"] {
             assert_eq!(
                 animation_fault("once = true", &format!("once = true\n{extra}")),
                 AnimationFault::SeveralEndings
@@ -498,6 +557,9 @@ mod tests {
             "duration = [1, 2]",
             "once = true",
             "speed = 96",
+            "to = \"edge\"",
+            "rise = 96",
+            "air = true",
             "next = { idle = 1 }",
         ] {
             assert_eq!(
@@ -521,6 +583,55 @@ mod tests {
         assert!(
             edited("start = \"idle\"", "start = \"idle\"\nsummon = \"stroll\"").is_ok(),
             "a walk can answer a summon"
+        );
+        assert_eq!(
+            event_fault("start = \"idle\"\nmeet = \"stroll\""),
+            EventFault::Moves
+        );
+        assert!(edited("start = \"idle\"", "start = \"idle\"\nmeet = \"wave\"").is_ok());
+    }
+
+    #[test]
+    fn a_walk_can_go_to_the_edge() {
+        let ending = |to| {
+            let pet = edited("speed = 96", to).expect("the walk is valid");
+            pet.animations()[2].ending()
+        };
+        let speed = Speed::new(96.0).expect("96 is a valid speed");
+        let to = Destination::Edge;
+        assert_eq!(
+            ending("speed = 96\nto = \"edge\""),
+            Some(Ending::Arrived { speed, to })
+        );
+        assert_eq!(ending("rise = 96"), Some(Ending::Risen { speed }));
+        assert!(matches!(
+            edited("speed = 96", "speed = 96\nto = \"moon\""),
+            Err(ManifestError::Parse(_))
+        ));
+        assert_eq!(
+            animation_fault("once = true", "once = true\nto = \"edge\""),
+            AnimationFault::ToWithoutWalk
+        );
+    }
+
+    #[test]
+    fn only_some_animations_can_play_in_the_air() {
+        let airborne = |from, to| {
+            let pet = edited(from, to).expect("the animation is valid");
+            pet.animations()
+                .iter()
+                .map(|a| a.airborne)
+                .collect::<Vec<_>>()
+        };
+        // Sorted by name: idle, panic, stroll, wave.
+        assert_eq!(airborne("fps = 12", "fps = 12"), [false; 4]);
+        let wave = airborne("once = true", "once = true\nair = true");
+        assert_eq!(wave, [false, false, false, true]);
+        let rise = airborne("once = true", "rise = 20");
+        assert_eq!(rise, [false, false, false, true]);
+        assert_eq!(
+            animation_fault("speed = 96", "speed = 96\nair = true"),
+            AnimationFault::WalkInAir
         );
     }
 }

@@ -11,15 +11,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Setting};
 use crate::core::kind::{PetKind, PetName, Sprite};
 use crate::core::rng::PetRng;
 use crate::core::screen::{PetScale, Screen, Surface};
 use crate::core::world::World;
 use crate::kind;
 use crate::shell::folder;
+use crate::shell::login;
 use crate::shell::quit::{self, QuitFlag};
-use crate::shell::tray::{Command, Tray};
+use crate::shell::tray::{Command, Switches, Tray};
 
 /// The time between two updates.
 pub const TICK: Duration = Duration::from_millis(33);
@@ -40,6 +41,7 @@ pub struct App {
     world: World,
     scale: PetScale,
     click_to_summon: bool,
+    wander: bool,
     paths: Paths,
     tray: Option<Tray>,
     quit: QuitFlag,
@@ -52,12 +54,14 @@ impl App {
     /// the system's user interface was initialized.
     pub fn new(config: &Config, paths: Paths, surface: Surface) -> Self {
         let screen = Screen::new(surface, config.scale);
-        let world = World::new(screen, PetRng::from_seed(config.seed), config.double_click);
+        let rng = PetRng::from_seed(config.seed);
+        let world = World::new(screen, rng, config.double_click, config.wander);
         let now = Instant::now();
         let mut app = Self {
             world,
             scale: config.scale,
             click_to_summon: config.click_to_summon,
+            wander: config.wander,
             paths,
             tray: Tray::new(),
             quit: quit::listen(),
@@ -138,6 +142,20 @@ impl App {
                 self.world.remove(&name);
                 self.save_pets();
             }
+            Command::ClickToSummon(on) => {
+                self.click_to_summon = on;
+                self.save(&Setting::ClickToSummon(on));
+            }
+            Command::Wander(on) => {
+                self.wander = on;
+                self.world.set_wander(on);
+                self.save(&Setting::Wander(on));
+            }
+            Command::StartAtLogin(on) => {
+                if let Err(error) = login::set(on) {
+                    error!("could not change whether Batates starts at login: {error}");
+                }
+            }
             Command::NewPet => match kind::create_starter(&self.paths.pets) {
                 Ok(dir) => folder::show(dir),
                 Err(error) => error!("could not make a new pet: {error}"),
@@ -169,14 +187,25 @@ impl App {
     }
 
     fn save_pets(&self) {
-        if let Err(error) = config::save_pets(&self.paths.config, self.world.names()) {
-            error!("could not save the pets to the config: {error}");
+        self.save(&Setting::Pets(self.world.names().cloned().collect()));
+    }
+
+    fn save(&self, setting: &Setting) {
+        if let Err(error) = config::save(&self.paths.config, setting) {
+            error!("could not save a setting to the config: {error}");
         }
     }
 
     fn refresh_menu(&self) {
         if let Some(tray) = &self.tray {
-            tray.show(&kind::available(&self.paths.pets), self.world.names());
+            let switches = Switches {
+                // Wayland hides these clicks.
+                click_to_summon: (!cfg!(target_os = "linux")).then_some(self.click_to_summon),
+                wander: self.wander,
+                start_at_login: login::enabled(),
+            };
+            let available = kind::available(&self.paths.pets);
+            tray.show(&available, self.world.names(), switches);
         }
     }
 }

@@ -7,13 +7,27 @@ fps = 8
 [animations.idle]
 fps = 6
 duration = [3, 8]
-next = { walk = 4, vibe = 3, hello = 1, nap = 1 }
+
+# The bigger the move, the smaller its number, so he does not wear it out.
+[animations.idle.next]
+walk = 20
+vibe = 12
+hello = 4
+nap = 3
+snack = 3
+guitar = 3
+sneeze = 2
+limbo = 1
+run = 1
+approach = 1
+chew = 1
+copter = 1
 
 [animations.walk]
 fps = 14
 # Three pixels per frame, the same as the foot on the ground, so he does not slide.
 speed = 42
-next = { idle = 3, vibe = 1 }
+next = { idle = 14, vibe = 4, trip = 1 }
 
 [animations.vibe]
 duration = [4, 10]
@@ -34,6 +48,106 @@ fps = 3
 duration = [8, 20]
 next = { idle = 1 }
 
+[animations.snack]
+fps = 6
+once = true
+next = { idle = 1 }
+
+[animations.sneeze]
+fps = 9
+once = true
+next = { idle = 1 }
+
+[animations.trip]
+once = true
+next = { idle = 1 }
+
+[animations.guitar]
+fps = 9
+duration = [4, 8]
+next = { idle = 1 }
+
+[animations.limbo]
+once = true
+next = { idle = 1 }
+
+[animations.high_five]
+fps = 10
+once = true
+next = { idle = 2, walk = 3 }
+
+# He runs into the edge of the screen and sees birds.
+
+[animations.run]
+fps = 16
+# Six pixels per frame.
+speed = 96
+to = "edge"
+next = { bonk = 1 }
+
+[animations.bonk]
+fps = 10
+once = true
+next = { dizzy = 1 }
+
+[animations.dizzy]
+fps = 9
+duration = [3, 5]
+next = { idle = 1 }
+
+# He climbs the edge of the screen and lets go.
+
+[animations.approach]
+fps = 14
+speed = 42
+to = "edge"
+next = { climb = 1 }
+
+[animations.climb]
+# Three pixels per frame, the same as the hands that hold on.
+rise = 24
+next = { idle = 2, dizzy = 1 }
+
+# His bubble gum carries him up until it pops.
+
+[animations.chew]
+fps = 5
+duration = [2, 4]
+next = { blow = 1 }
+
+[animations.blow]
+fps = 7
+once = true
+next = { bubble = 1 }
+
+[animations.bubble]
+rise = 30
+next = { splat = 1 }
+
+[animations.splat]
+fps = 7
+once = true
+air = true
+next = { idle = 2, dizzy = 1 }
+
+# His headphones carry him up until they stop.
+
+[animations.copter]
+fps = 20
+rise = 45
+next = { hover = 1 }
+
+[animations.hover]
+fps = 20
+duration = [1, 4]
+air = true
+next = { stall = 1 }
+
+[animations.stall]
+once = true
+air = true
+next = { idle = 2, dizzy = 1 }
+
 [animations.drag]
 fps = 9
 
@@ -44,3 +158,4 @@ drop = "idle"
 click = "hello"
 double_click = "hop"
 summon = "walk"
+meet = "high_five"

@@ -119,6 +119,8 @@ fn overlay_panel(mtm: MainThreadMarker, frame: CGRect) -> Retained<NSPanel> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Place {
     frame: CGRect,
+    /// The bottom edge of the menu bar, or the top of the screen without one.
+    top: f64,
     /// The top edge of the Dock, or the bottom of the screen without one.
     floor: f64,
     scale: f64,
@@ -130,6 +132,7 @@ impl Place {
         let screen = NSScreen::screens(mtm).firstObject()?;
         Some(Self {
             frame: screen.frame(),
+            top: screen.visibleFrame().origin.y + screen.visibleFrame().size.height,
             floor: screen.visibleFrame().origin.y,
             scale: screen.backingScaleFactor(),
         })
@@ -138,9 +141,11 @@ impl Place {
     fn surface(&self) -> Surface {
         let CGSize { width, height } = self.frame.size;
         let pixels = |points: f64| (points * self.scale).round() as u32;
+        let from_top = |y: f64| pixels(height - (y - self.frame.origin.y));
         Surface {
             size: UVec2::new(pixels(width), pixels(height)),
-            floor: pixels(height - (self.floor - self.frame.origin.y)),
+            top: from_top(self.top),
+            floor: from_top(self.floor),
             scale: self.scale as f32,
             // The window server decides clicks in whole points.
             grid: self.scale.round() as u32,
