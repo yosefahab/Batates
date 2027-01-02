@@ -57,6 +57,10 @@ cargo run
 Quit from the tray icon, with `batates --quit`, or with Ctrl-C. Only one
 instance runs at a time; a second launch refuses and tells you so.
 
+`batates --play guitar` makes the pets on screen play one of their animations, for
+example when a build is done: `cargo build && batates --play guitar`. The names are in
+the pet's `pet.toml`.
+
 ## Configuration
 
 Optional. Without a config file the defaults apply. See `config.example.toml`
@@ -182,7 +186,12 @@ back per frame. Multiply that by the frames per second to get the `speed`.
 | `drop`                  | the pet lands. Without it, the `start` animation plays       |
 | `crash`                 | the pet lands after you let go of it high up. Without it, `drop` plays |
 | `slam`                  | you drag the pet into the left or right edge fast. It falls, and this plays when it lands |
+| `throw`                 | you let go of the pet while you move it fast. This plays while it flies and bounces, and has no ending and no `next`. Then `slam` plays, or else `crash`. Without it, the pet drops |
+| `shake`                 | you shake the pet. This replaces `drag` until it lands, and has no ending and no `next` |
+| `shake_drop`            | the pet lands after you shook it                             |
+| `squash`                | another pet falls on the head of this one                    |
 | `click`, `double_click` | you click the pet. Without them, it does not react           |
+| `annoy`                 | you click the pet five times in a row. It names several animations, like `next`, such as `annoy = { shout = 2, cry = 1 }`. The pet ignores clicks until this ends |
 | `summon`                | you click somewhere else. It needs an animation with `speed` |
 | `double_summon`         | you double-click somewhere else. It also needs `speed`. Without it, the pet answers with `summon` |
 | `meet`                  | the pet comes face to face with another one. It cannot use `speed` or `rise` |
@@ -191,6 +200,9 @@ Two pets meet when both have a `meet` animation and one walks up to the other. T
 stop where the furthest points of their drawings touch. Draw the hand 39 pixels
 above the bottom edge, in frames 4 to 6 at 10 frames per second, and it also fits
 Tato's high five. Each pet then waits a minute before it meets another.
+
+A thrown pet that flies into another one drops, and sends the other one flying if it has
+a `throw` animation.
 
 A pet that could get stuck is rejected, and so is a misspelled setting. The tray menu
 shows an image that no animation uses. `batates --check <folder>` checks a pet without

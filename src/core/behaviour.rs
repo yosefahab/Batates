@@ -145,19 +145,30 @@ impl Animation {
 }
 
 /// Which animation each event starts. `None` means the pet does not react.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Reactions {
     pub start: AnimationId,
     /// Plays while the pet is held and while it falls.
     pub drag: AnimationId,
+    /// Plays while a thrown pet flies. Without it, a throw is a drop.
+    pub throw: Option<AnimationId>,
+    /// Plays in place of `drag` after the user shook the pet.
+    pub shake: Option<AnimationId>,
     /// Plays when a dropped pet lands.
     pub drop: AnimationId,
     /// Plays in place of `drop` when the pet was let go high up.
     pub crash: Option<AnimationId>,
-    /// Plays when the user hits the edge of the screen with the pet.
+    /// Plays when a pet lands that the user threw, or hit the edge of the screen with.
     pub slam: Option<AnimationId>,
+    /// Plays when a pet lands that the user shook.
+    pub shake_drop: Option<AnimationId>,
+    /// Plays when another pet falls on this one.
+    pub squash: Option<AnimationId>,
     pub click: Option<AnimationId>,
     pub double_click: Option<AnimationId>,
+    /// One of these plays after many clicks in a row. Until it ends, the pet ignores
+    /// the user.
+    pub annoy: Option<WeightedTable<AnimationId>>,
     pub summon: Option<AnimationId>,
     pub double_summon: Option<AnimationId>,
     /// Plays when two pets come face to face.
@@ -165,10 +176,19 @@ pub struct Reactions {
 }
 
 impl Reactions {
+    /// Plays when a pet lands that was thrown.
+    pub fn after_throw(&self) -> AnimationId {
+        self.slam.or(self.crash).unwrap_or(self.drop)
+    }
+
     fn all(&self) -> impl Iterator<Item = AnimationId> {
         let optional = [
             self.crash,
             self.slam,
+            self.throw,
+            self.shake,
+            self.shake_drop,
+            self.squash,
             self.click,
             self.double_click,
             self.summon,
@@ -178,6 +198,7 @@ impl Reactions {
         [self.start, self.drag, self.drop]
             .into_iter()
             .chain(optional.into_iter().flatten())
+            .chain(self.annoy.iter().flat_map(WeightedTable::values))
     }
 }
 
@@ -323,6 +344,11 @@ mod tests {
                 double_click: None,
                 crash: None,
                 slam: None,
+                throw: None,
+                shake: None,
+                shake_drop: None,
+                squash: None,
+                annoy: None,
                 summon: None,
                 double_summon: None,
                 meet: None,

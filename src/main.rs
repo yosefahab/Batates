@@ -13,8 +13,8 @@ use std::process::ExitCode;
 
 use app::{App, Paths};
 use core::kind::PetName;
+use shell::control::{self, Answer};
 use shell::gallery::GALLERY;
-use shell::quit;
 
 /// Exit code for a config the user must fix.
 const EXIT_BAD_CONFIG: u8 = 2;
@@ -30,6 +30,10 @@ struct Cli {
     /// Ask a running instance to exit, then quit.
     #[arg(long)]
     quit: bool,
+
+    /// Ask the pets of a running instance to play one of their animations.
+    #[arg(long, value_name = "ANIMATION")]
+    play: Option<String>,
 
     /// Check these pet folders, and say what is wrong with them.
     #[arg(long, value_name = "FOLDER", num_args = 1..)]
@@ -58,7 +62,7 @@ fn main() -> ExitCode {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("warn"));
 
     if cli.quit {
-        return match quit::request_quit() {
+        return match control::request_quit() {
             Ok(true) => {
                 println!("batates: asked the running instance to quit");
                 ExitCode::SUCCESS
@@ -72,6 +76,17 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+
+    if let Some(animation) = &cli.play {
+        let problem = match control::request_play(animation) {
+            Ok(Answer::Played) => return ExitCode::SUCCESS,
+            Ok(Answer::Unknown) => format!("no pet on screen has the animation `{animation}`"),
+            Ok(Answer::NotRunning) => "no instance is running".to_string(),
+            Err(error) => format!("could not reach a running instance: {error}"),
+        };
+        eprintln!("batates: {problem}");
+        return ExitCode::FAILURE;
     }
 
     if !cli.check.is_empty() {
@@ -92,7 +107,7 @@ fn main() -> ExitCode {
     }
 
     // One overlay is enough, and several would fight over the same screen.
-    if quit::instance_running() {
+    if control::instance_running() {
         eprintln!("batates: already running. Use `batates --quit` to stop it.");
         return ExitCode::FAILURE;
     }

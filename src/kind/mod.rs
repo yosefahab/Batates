@@ -37,6 +37,7 @@ const TATO: BuiltinPet = builtin_pet!(
     "pets/tato",
     "tato",
     [
+        "angry",
         "blow",
         "bonk",
         "bubble",
@@ -51,13 +52,19 @@ const TATO: BuiltinPet = builtin_pet!(
         "idle",
         "limbo",
         "nap",
+        "potato",
         "run",
+        "shaken",
+        "sign",
         "slam",
         "snack",
         "sneeze",
         "splat",
+        "squash",
+        "stagger",
         "stall",
         "trip",
+        "tumble",
         "vibe",
         "walk",
     ]
@@ -74,6 +81,8 @@ const FINN: BuiltinPet = builtin_pet!(
         "jumping",
         "sending_love",
         "sitting",
+        "squash",
+        "tumble",
         "walking",
     ]
 );
@@ -247,12 +256,14 @@ fn build(
         author,
         behaviour,
         strips,
+        names,
         used,
     } = manifest::parse(manifest, load_strip)?;
     let kind = PetKind {
         name: name.clone(),
         behaviour,
         strips,
+        names,
     };
     Ok(Checked {
         kind,
@@ -429,8 +440,8 @@ mod tests {
         bytes
     }
 
-    /// Every built-in pet must load, and each of its animations except the drag
-    /// must lead on to others.
+    /// Every built-in pet must load, and each of its animations that ends must lead
+    /// on to others.
     #[test]
     fn builtin_pets_are_valid_and_never_get_stuck() {
         for pet in BUILTIN_PETS.iter().chain([&STARTER]) {
@@ -440,7 +451,7 @@ mod tests {
             let animations = behaviour.animations().len();
             assert_eq!(used.len(), pet.strips.len(), "{}: unused image", pet.name);
             for start in (0..animations).map(AnimationId) {
-                if start == behaviour.reactions.drag {
+                if behaviour.get(start).ending().is_none() {
                     continue;
                 }
                 let mut rng = PetRng::from_seed(Seed(11));
@@ -466,7 +477,7 @@ mod tests {
     }
 
     /// For six hours, two of each built-in pet stay between the top of the screen,
-    /// the floor and the edges, and show everything they can do by themselves.
+    /// the floor and the edges. Every minute something starts one of their animations.
     #[test]
     fn builtin_pets_live_on_the_screen() {
         let surface = Surface {
@@ -487,7 +498,13 @@ mod tests {
             world.add(kind.clone());
             world.add(kind.clone());
             let mut shown = HashSet::new();
-            for _ in 0..6 * 3600 * 20 {
+            let minute = 60 * 20;
+            for tick in 0..6 * 60 * minute {
+                if tick % minute == 0 {
+                    let names = kind.names.keys();
+                    let name = names.cycle().nth(tick / minute);
+                    world.play(name.expect("a pet has animations"));
+                }
                 world.tick(Duration::from_millis(50));
                 for sprite in world.sprites() {
                     let (x, y) = (sprite.origin.x + canvas / 2, sprite.origin.y);
@@ -497,11 +514,11 @@ mod tests {
                 }
             }
             let on = &kind.behaviour.reactions;
-            let asked = [on.click, on.double_click, on.crash, on.slam, Some(on.drag)];
+            let in_hand = [Some(on.drag), on.throw, on.shake];
             for (index, strip) in kind.strips.iter().enumerate() {
                 assert!(
                     shown.contains(&std::sync::Arc::as_ptr(strip))
-                        || asked.contains(&Some(AnimationId(index))),
+                        || in_hand.contains(&Some(AnimationId(index))),
                     "{} never showed the image of animation {index}",
                     pet.name
                 );

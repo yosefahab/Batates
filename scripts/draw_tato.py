@@ -29,6 +29,7 @@ INK, WHITE, SHADE, NOTE = (
     (124, 77, 255, 255),
 )
 GUM, GUM_SHADE = (255, 143, 190, 255), (226, 104, 160, 255)
+RED = (222, 62, 56, 255)
 POTATO, POTATO_SHADE = (214, 168, 104, 255), (172, 126, 70, 255)
 
 
@@ -119,6 +120,16 @@ def stroke(pts, w):
     return fn
 
 
+def together(*shapes):
+    """Several shapes with one outline around them."""
+
+    def fn(d):
+        for shape in shapes:
+            shape(d)
+
+    return fn
+
+
 def turn(p, c, deg):
     a = math.radians(deg)
     x, y = p[0] - c[0], p[1] - c[1]
@@ -161,10 +172,10 @@ def draw_head(img, centre, pivot, p):
         return columns
 
     top, ears = -16 - p.band - p.phones, -2 - p.phones
-    band = [(-17.5, ears), (-16.8, top - 0.5), (17, top + 0.5), (18, ears)]
-    part(img, stroke([R(x * p.spin, y) for x, y in band], 1.9), slide=slide)
-    for x in (-14.5, 15.0):
-        part(img, oval(R(x * p.spin, ears + 0.5), 3, 4), slide=slide)
+    H = lambda x, y: R(0.5 + x * p.spin, y)
+    band = stroke([H(-17, ears), H(-17, top), H(17, top), H(17, ears)], 1.9)
+    cups = [oval(H(x, ears + 0.5), 3.5, 4) for x in (-15, 15)]
+    part(img, together(band, *cups), slide=slide)
     part(
         img,
         poly([R(-12, -10.5), R(13, -10.5), R(13.6, 7), R(11.5, 10), R(-11.5, 9.5), R(-13.2, 8)]),
@@ -272,10 +283,10 @@ def draw_turned_head(img, p):
     """Draws the head and headphones at any angle."""
     P = lambda x, y: turn((p.head[0] + x, p.head[1] + y), p.head, p.turned)
     top = -16 - p.band
-    part(img, stroke([P(-17.5, -2), P(-16.8, top - 0.5), P(17, top + 0.5), P(18, -2)], 1.9))
+    band = stroke([P(-16.5, -2), P(-16.5, top), P(17.5, top), P(17.5, -2)], 1.9)
     around = [k * math.pi / 8 for k in range(16)]
-    for x in (-14.5, 15.0):
-        part(img, poly([P(x + 3 * math.cos(a), -1.5 + 4 * math.sin(a)) for a in around]))
+    cup = lambda x: poly([P(x + 3.5 * math.cos(a), -1.5 + 4 * math.sin(a)) for a in around])
+    part(img, together(band, cup(-14.5), cup(15.5)))
     part(
         img,
         poly([P(-12, -10.5), P(13, -10.5), P(13.6, 7), P(11.5, 10), P(-11.5, 9.5), P(-13.2, 8)]),
@@ -323,6 +334,9 @@ def draw(p):
     img = Image.new("RGBA", (SIZE, SIZE))
     if isinstance(p, Joints):
         draw_joints(img, p)
+        return img
+    if callable(p):
+        p(img)
         return img
     for thing in p.behind:
         thing(img)
@@ -748,6 +762,191 @@ def stall(i):
     )
 
 
+# --- In the user's hand, and out of it ---
+
+
+def tumble(i):
+    """He flies through the air in a ball and turns once per loop."""
+    centre, turned = (CX, 61), 360 * i / FRAMES
+    P = lambda x, y: turn((centre[0] + x, centre[1] + y), centre, turned)
+    return Joints(
+        hip=P(-7, 15),
+        shoulder=P(-5, 1),
+        head=P(1, -11),
+        turned=turned,
+        legs=((P(10, 9), P(6, 23)), (P(8, 10), P(3, 24))),
+        arms=((P(6, 8), P(11, 15)), (P(2, 10), P(9, 17))),
+        bag=P(-16, 10 + 2 * (i % 2)),
+        bag_turned=turned + 30,
+        eyes="wide",
+        look=0,
+    )
+
+
+def shaken(i):
+    """He hangs there and sees everything turn."""
+    a, b = wave(i), wave(i, ph=0.25)
+    return Pose(
+        lift=6,
+        arm_l=14 + 8 * a,
+        arm_r=14 - 8 * a,
+        head=(round(2 * a), round(1 + b)),
+        tilt=9 * a,
+        eyes="dizzy",
+        foot_l=(-3 + 2 * b, -3),
+        foot_r=(3.5 + 2 * b, -3),
+        bag=14 * b,
+    )
+
+
+def stagger(i):
+    """He cannot walk straight, shakes his head, and is fine again."""
+    if i < 24:
+        a, b, left = wave(i), wave(i, ph=0.25), 1 - i / 32
+        return Pose(
+            lean=round(6 * a * left),
+            squash=round(1 + abs(a)),
+            head=(round(3 * b * left), 1),
+            tilt=10 * a * left,
+            eyes="dizzy",
+            arm_l=50 + 30 * a * left,
+            arm_r=50 - 30 * a * left,
+            foot_l=(-5 + 4 * a * left, 3 * max(0, b)),
+            foot_r=(6 + 4 * a * left, 3 * max(0, -b)),
+            bag=18 * b * left,
+        )
+    if i < 30:
+        side = (-1, 1)[i % 2]
+        return Pose(tilt=7 * side, head=(2 * side, 0), eyes="shut", band=1, bag=6 * side)
+    return Pose(squash=31 - i)
+
+
+def pancake(height):
+    """He is as flat as this many pixels."""
+
+    def thing(img):
+        top, wide = GROUND - 1 - height, 30 - height // 2
+        for side in (-1, 1):
+            part(img, stroke([(CX + side * 12, GROUND - 2.5), (CX + side * (wide + 9), GROUND - 2.5)], 2.2))
+        part(img, stroke([(CX - wide, top + 3), (CX - wide + 3, top - 2), (CX + wide - 3, top - 2), (CX + wide, top + 3)], 1.9))
+        slab = [(-wide + 2, top), (wide - 2, top), (wide, GROUND - 2), (-wide, GROUND - 2)]
+        part(
+            img,
+            poly([(CX + x, y) for x, y in slab]),
+            shade=poly([(CX + wide - 5, 0), (SIZE, 0), (SIZE, SIZE), (CX + wide - 8, SIZE)]),
+        )
+        for side in (-1, 1):
+            part(img, oval((CX + side * wide, GROUND - 1 - height / 2), 3, height / 2))
+        for x in (-12, 9):
+            for dx, dy in EYES["dizzy"]:
+                img.putpixel((CX + x + dx, GROUND - 2 - height // 2 + dy), INK)
+
+    return thing
+
+
+def brows(down):
+    def thing(img):
+        d = ImageDraw.Draw(img)
+        d.line([CX - 10, 35 + down, CX - 5, 38 + down], fill=INK)
+        d.line([CX + 10, 35 + down, CX + 5, 38 + down], fill=INK)
+
+    return thing
+
+
+def squash(i):
+    """Something lands on him, and he pops back up."""
+    if i < 10:
+        return pancake((7, 9, 8, 8, 8, 8, 8, 8, 9, 7)[i])
+    return (
+        Pose(squash=12, foot_l=(-7, 0), foot_r=(8, 0), eyes="shut", arm_l=70, arm_r=70),
+        Pose(lift=7, band=5, arm_l=130, arm_r=130, eyes="wide"),
+        Pose(lift=3, band=3, arm_l=90, arm_r=90, eyes="wide"),
+        Pose(squash=3, eyes="wide"),
+    )[i - 10]
+
+
+def angry(i):
+    """He stamps and shakes his fist."""
+    if i >= 20:
+        return Pose(squash=21 - i)
+    stamp = i % 4 < 2
+    return Pose(
+        squash=int(not stamp),
+        arm_l=40,
+        bend_l=-75,
+        arm_r=125,
+        bend_r=40 if i % 2 else 5,
+        foot_l=(-4, 4 if stamp else 0),
+        bag=5 if stamp else -3,
+        extra=(("!", 24, 14 + i % 2),),
+        front=(brows(int(not stamp)),),
+    )
+
+
+def in_bag(i):
+    """He looks for something in his bag."""
+    return Pose(hand_r=(-4, -17), look=(-2, 2), squash=1, bag=4 * (i % 2))
+
+
+def sign(i):
+    """He holds up a stop sign. It has no text, because he is flipped when he faces left."""
+    if i < 5 or 36 <= i < 39:
+        return in_bag(i)
+    if i >= 39:
+        return Pose()
+    up = (0, 5, 9)[min(i - 5, 2)] + (i > 10 and i % 8 < 2)
+
+    def board(img):
+        x, y = CX + 27, GROUND - 40 - up
+        part(img, stroke([(x, y + 8), (x, y + 17)], 1.6), fill=POTATO)
+        part(img, oval((x, y), 9, 9), fill=RED)
+        ImageDraw.Draw(img).rectangle([x - 6, y - 2, x + 5, y + 1], fill=WHITE)
+
+    def flat_brows(img):
+        d = ImageDraw.Draw(img)
+        for x in (CX - 9, CX + 4):
+            d.line([x, 38, x + 5, 38], fill=INK)
+
+    return Pose(arm_l=18, hand_r=(26, -26 - up), front=(board, flat_brows))
+
+
+def potato(i):
+    """He throws a potato at the screen. It sticks there and slides down."""
+
+    def towards_you(x, y, size):
+        under = lambda d: d.rectangle([*s((0, y + size * 0.25)), *s((SIZE, SIZE))], fill=255)
+        return lambda img: part(
+            img, oval((CX + x, y), size, size * 0.78), shade=under, fill=POTATO, shade_fill=POTATO_SHADE
+        )
+
+    def splat_at(x, y):
+        corner = lambda k, size: (x + size * math.cos(k * math.pi / 12), y + 0.85 * size * math.sin(k * math.pi / 12))
+        edge = [corner(k, (19, 13, 17, 12)[k % 4]) for k in range(24)]
+        under = lambda d: d.rectangle([*s((0, y + 5)), *s((SIZE, 2 * SIZE))], fill=255)
+
+        def thing(img):
+            part(img, poly(edge), shade=under, fill=POTATO, shade_fill=POTATO_SHADE)
+            d = ImageDraw.Draw(img)
+            d.point([(x + dx, y + dy) for dx, dy in ((-6, -5), (5, -3), (-2, 3))], fill=POTATO_SHADE)
+
+        return thing
+
+    if i < 5:
+        return in_bag(i)
+    if i < 9:
+        k = i - 5
+        x, y = ((8, -30), (20, -46), (24, -52), (25, -53))[k]
+        return Pose(hand_r=(x, y), tilt=3 * k, lean=-k, arm_l=40, front=(held_potato(x + 2, y - 2, 0),))
+    if i < 12:
+        ball = ((14, 44, 6), (10, 42, 11), (5, 40, 17))[i - 9]
+        return Pose(lean=2, tilt=-4, hand_r=(12, -30), arm_l=50, eyes="wide", front=(towards_you(*ball),))
+    if i < 36:
+        apart = 3 if i % 4 < 2 else 8  # he dusts off his hands
+        slid = (splat_at(CX + 4, 40 + 3 * max(0, i - 16)),)
+        return Pose(hand_l=(-apart, -24), hand_r=(apart, -24), eyes="happy", front=slid)
+    return Pose(eyes="happy" if i < 38 else "open")
+
+
 # --- With another pet ---
 
 
@@ -766,7 +965,7 @@ def high_five(i):
 # --- On his own ---
 
 
-def potato(x, y, bites):
+def held_potato(x, y, bites):
     """A potato at his hand, with up to three bites out of it."""
     c = (CX + x, GROUND + y)
 
@@ -800,7 +999,7 @@ def snack(i):
         eyes, chewing = ("open" if step < 2 else "happy"), step % 2 == 1
     else:
         eyes, chewing = "happy", i % 2 == 1
-    food = (potato(hand[0] + 3, hand[1] - 2, bites),) if 3 <= i and bites < 3 and hand else ()
+    food = (held_potato(hand[0] + 3, hand[1] - 2, bites),) if 3 <= i and bites < 3 and hand else ()
     return Pose(
         head=(0, 1 if chewing else 0),
         look=look,
@@ -950,6 +1149,13 @@ ANIMATIONS = {
     bonk: 5 * FRAMES,
     crash: 36,
     slam: 38,
+    tumble: FRAMES,
+    shaken: FRAMES,
+    stagger: 32,
+    squash: 14,
+    angry: 22,
+    sign: 40,
+    potato: 40,
     climb: FRAMES,
     blow: CHEWS + FRAMES,
     bubble: FRAMES,

@@ -72,13 +72,13 @@ pub enum AnimationFault {
     NoNext,
     #[error("`next` names `{0}`, which does not exist")]
     UnknownNext(String),
-    #[error("`next` names `{0}`, which only a drag can start")]
-    NextIsDrag(String),
+    #[error("`next` names `{0}`, which only plays in the hand or in flight")]
+    NextIsUnending(String),
     #[error(
-        "this is the drag animation, which lasts until the pet is dropped, \
+        "this plays until the pet is dropped or lands, \
          so it can only use `fps` and `image`"
     )]
-    DragEnds,
+    UnendingEnds,
 }
 
 /// What is wrong with one entry of `[on]`.
@@ -86,8 +86,8 @@ pub enum AnimationFault {
 pub enum EventFault {
     #[error("this animation does not exist")]
     Unknown,
-    #[error("only a drag can start the drag animation")]
-    IsDrag,
+    #[error("this animation is for `drag`, `throw` or `shake`, so no other event can start it")]
+    IsUnending,
     #[error("a summoned pet must walk, so this animation needs `speed`")]
     NotAWalk,
     #[error("two pets that meet stand still, so this animation cannot use `speed` or `rise`")]
@@ -134,8 +134,13 @@ struct RawReactions {
     drop: Option<String>,
     crash: Option<String>,
     slam: Option<String>,
+    throw: Option<String>,
+    shake: Option<String>,
+    shake_drop: Option<String>,
+    squash: Option<String>,
     click: Option<String>,
     double_click: Option<String>,
+    annoy: Option<BTreeMap<String, NonZeroU16>>,
     summon: Option<String>,
     double_summon: Option<String>,
     meet: Option<String>,
@@ -149,6 +154,8 @@ pub struct Parsed {
     /// In the order of [`Behaviour::animations`]. Animations with the same image
     /// share one strip.
     pub strips: Vec<Arc<Strip>>,
+    /// The animations that can play on the floor, by name.
+    pub names: BTreeMap<String, AnimationId>,
     /// The names of the images of the animations that something can start.
     pub used: BTreeSet<String>,
 }
@@ -169,7 +176,11 @@ pub fn parse<E: From<ManifestError>>(
 
     let names = Names {
         animations: &raw.animations,
-        drag: &raw.on.drag,
+        unending: [
+            Some(&raw.on.drag),
+            raw.on.throw.as_ref(),
+            raw.on.shake.as_ref(),
+        ],
     };
     let reactions = names.reactions(&raw.on)?;
     let mut animations = Vec::with_capacity(raw.animations.len());
@@ -206,6 +217,7 @@ pub fn parse<E: From<ManifestError>>(
     Ok(Parsed {
         author: raw.author,
         used: used.collect(),
+        names: names.on_the_floor().collect(),
         behaviour,
         strips,
     })
@@ -231,7 +243,8 @@ fn fps(fps: u32) -> Option<Fps> {
 /// sorted map.
 struct Names<'a> {
     animations: &'a BTreeMap<String, RawAnimation>,
-    drag: &'a str,
+    /// What plays until the pet is dropped or lands.
+    unending: [Option<&'a String>; 3],
 }
 
 impl Names<'_> {
@@ -242,6 +255,17 @@ impl Names<'_> {
             .map(AnimationId)
     }
 
+    fn is_unending(&self, name: &str) -> bool {
+        self.unending.iter().flatten().any(|other| *other == name)
+    }
+
+    fn on_the_floor(&self) -> impl Iterator<Item = (String, AnimationId)> {
+        let names = self.animations.keys().enumerate();
+        names
+            .filter(|(_, name)| !self.is_unending(name))
+            .map(|(id, name)| (name.clone(), AnimationId(id)))
+    }
+
     fn reactions(&self, on: &RawReactions) -> Result<Reactions, ManifestError> {
         let resolve = |event, name: &str| {
             let error = |fault| ManifestError::Event {
@@ -250,8 +274,8 @@ impl Names<'_> {
                 fault,
             };
             let id = self.id(name).ok_or_else(|| error(EventFault::Unknown))?;
-            if name == self.drag && event != "drag" {
-                return Err(error(EventFault::IsDrag));
+            if self.is_unending(name) && !matches!(event, "drag" | "throw" | "shake") {
+                return Err(error(EventFault::IsUnending));
             }
             if matches!(event, "summon" | "double_summon") && self.animations[name].speed.is_none()
             {
@@ -267,6 +291,11 @@ impl Names<'_> {
             name.as_deref().map(|name| resolve(event, name)).transpose()
         };
 
+        let annoy = on.annoy.iter().flatten();
+        let annoy = annoy
+            .map(|(name, weight)| Ok((resolve("annoy", name)?, *weight)))
+            .collect::<Result<_, ManifestError>>()?;
+
         let start = resolve("start", &on.start)?;
         Ok(Reactions {
             start,
@@ -274,8 +303,13 @@ impl Names<'_> {
             drop: optional("drop", &on.drop)?.unwrap_or(start),
             crash: optional("crash", &on.crash)?,
             slam: optional("slam", &on.slam)?,
+            throw: optional("throw", &on.throw)?,
+            shake: optional("shake", &on.shake)?,
+            shake_drop: optional("shake_drop", &on.shake_drop)?,
+            squash: optional("squash", &on.squash)?,
             click: optional("click", &on.click)?,
             double_click: optional("double_click", &on.double_click)?,
+            annoy: WeightedTable::new(annoy),
             summon: optional("summon", &on.summon)?,
             double_summon: optional("double_summon", &on.double_summon)?,
             meet: optional("meet", &on.meet)?,
@@ -297,7 +331,7 @@ impl Names<'_> {
         }
         let rate = raw.fps.unwrap_or(default_fps);
         let fps = fps(rate).ok_or(AnimationFault::Fps { fps: rate })?;
-        let exit = if name == self.drag {
+        let exit = if self.is_unending(name) {
             release(raw)?
         } else {
             Exit::Next {
@@ -314,8 +348,8 @@ impl Names<'_> {
             .iter()
             .flatten()
             .map(|(name, weight)| {
-                if name == self.drag {
-                    return Err(AnimationFault::NextIsDrag(name.clone()));
+                if self.is_unending(name) {
+                    return Err(AnimationFault::NextIsUnending(name.clone()));
                 }
                 let id = self
                     .id(name)
@@ -340,7 +374,7 @@ fn release(raw: &RawAnimation) -> Result<Exit, AnimationFault> {
             air: false,
             next: None,
         } => Ok(Exit::Release),
-        _ => Err(AnimationFault::DragEnds),
+        _ => Err(AnimationFault::UnendingEnds),
     }
 }
 
@@ -444,7 +478,7 @@ mod tests {
     fn a_valid_pet_gets_its_defaults() {
         let pet = parse_text(&VALID.replacen("fps = 12", "", 1)).expect("the example is valid");
 
-        let on = pet.reactions;
+        let on = &pet.reactions;
         assert_eq!(on.drop, on.start, "drop falls back to start");
         assert_eq!((on.click, on.double_click, on.summon), (None, None, None));
         assert_eq!(on.meet, None);
@@ -603,13 +637,15 @@ mod tests {
     fn only_a_drag_starts_the_drag_animation() {
         assert_eq!(
             animation_fault("stroll = 3", "panic = 3"),
-            AnimationFault::NextIsDrag("panic".into())
+            AnimationFault::NextIsUnending("panic".into())
         );
-        assert_eq!(event_fault("start = \"panic\""), EventFault::IsDrag);
+        assert_eq!(event_fault("start = \"panic\""), EventFault::IsUnending);
         for event in [
             "drop",
             "crash",
             "slam",
+            "shake_drop",
+            "squash",
             "click",
             "double_click",
             "summon",
@@ -617,7 +653,7 @@ mod tests {
         ] {
             assert_eq!(
                 event_fault(&format!("start = \"idle\"\n{event} = \"panic\"")),
-                EventFault::IsDrag,
+                EventFault::IsUnending,
                 "{event}"
             );
         }
@@ -639,8 +675,42 @@ mod tests {
                     "[animations.panic]",
                     &format!("[animations.panic]\n{extra}")
                 ),
-                AnimationFault::DragEnds,
+                AnimationFault::UnendingEnds,
                 "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_throw_and_a_shake_play_until_the_pet_lands() {
+        for event in ["throw", "shake"] {
+            let on = format!("start = \"idle\"\n{event} = ");
+            let with = |animation: &str| {
+                let table = format!("[animations.panic]\n\n{animation}");
+                parse_all(
+                    &VALID
+                        .replace("[animations.panic]", &table)
+                        .replace("start = \"idle\"", &format!("{on}\"spin\"")),
+                )
+            };
+            let parsed = with("[animations.spin]").expect("it needs no settings");
+            assert!(parsed.used.contains("spin"));
+            let names: Vec<&str> = parsed.names.keys().map(String::as_str).collect();
+            assert_eq!(
+                names,
+                ["idle", "stroll", "wave"],
+                "nothing else can start it"
+            );
+            assert!(with("[animations.spin]\nonce = true").is_err());
+
+            let shared = format!("{on}\"panic\"");
+            assert!(
+                edited("start = \"idle\"", &shared).is_ok(),
+                "the drag fits too"
+            );
+            assert_eq!(
+                event_fault(&format!("{on}\"panic\"\nclick = \"panic\"")),
+                EventFault::IsUnending
             );
         }
     }
@@ -663,6 +733,15 @@ mod tests {
             EventFault::Moves
         );
         assert!(edited("start = \"idle\"", "start = \"idle\"\nmeet = \"wave\"").is_ok());
+        for (name, fault) in [
+            ("fly", EventFault::Unknown),
+            ("panic", EventFault::IsUnending),
+        ] {
+            let annoy = format!("start = \"idle\"\nannoy = {{ wave = 1, {name} = 1 }}");
+            assert_eq!(event_fault(&annoy), fault);
+        }
+        let annoy = "start = \"idle\"\nannoy = { wave = 2, stroll = 1 }";
+        assert!(edited("start = \"idle\"", annoy).is_ok());
     }
 
     #[test]

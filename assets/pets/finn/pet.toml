@@ -36,6 +36,16 @@ fps = 3
 duration = [3, 8]
 next = { idle = 3, eating = 2, chilling = 2 }
 
+# These two are turned and squeezed frames of jumping.png.
+
+[animations.squash]
+fps = 10
+once = true
+next = { idle = 1 }
+
+[animations.tumble]
+fps = 12
+
 [animations.walking]
 fps = 9
 speed = 64
@@ -45,6 +55,9 @@ next = { idle = 3, sitting = 2, chilling = 2 }
 start = "chilling"
 drag = "dragged"
 drop = "sitting"
+crash = "squash"
+throw = "tumble"
+squash = "squash"
 click = "sending_love"
 double_click = "jumping"
 summon = "walking"
