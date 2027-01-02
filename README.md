@@ -37,8 +37,12 @@ quit.
 | Drop another pet on his head       | is flat for a moment, and then angry          |
 | Click or double-click elsewhere    | walks or runs there (macOS, not with a finger) |
 
-Or let a program do it: `cargo build && batates --play guitar`. The names of the
-animations are in the pet's `pet.toml`.
+Or let a program do it. The names of the animations are in the pet's `pet.toml`.
+
+```sh
+/Applications/Batates.app/Contents/MacOS/batates --play guitar  # macOS
+./batates --play guitar                                         # Linux
+```
 
 ## More pets
 
