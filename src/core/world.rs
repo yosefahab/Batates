@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::animation::{AnimationCursor, step_animation};
-use super::behaviour::{AnimationId, Destination, Ending};
+use super::behaviour::{AnimationId, Destination, Ending, WeightedTable};
 use super::brain::{PetBrain, step_brain};
 use super::kind::{CANVAS, PetKind, PetName, Sprite};
 use super::movement::{Facing, step_fall, step_towards};
@@ -27,6 +27,52 @@ const SLAM_MEMORY: Duration = Duration::from_millis(150);
 /// The shortest time to measure a speed over. The system can report several moves
 /// at once.
 const SLAM_SAMPLE: Duration = Duration::from_millis(20);
+
+/// How fast the hand must move when it lets go for a throw, in drawn pixels per
+/// second.
+const THROW_SPEED: f32 = 500.0;
+
+/// The fastest a pet can fly, in drawn pixels per second.
+const MAX_THROW_SPEED: f32 = 1500.0;
+
+/// How long before the pet is let go the hand's speed still counts.
+const THROW_MEMORY: Duration = Duration::from_millis(100);
+
+/// How much speed a thrown pet keeps when it bounces.
+const BOUNCE: f32 = 0.5;
+
+/// How much of its sideways speed a thrown pet keeps when it touches the floor.
+const SKID: f32 = 0.7;
+
+/// A thrown pet that would bounce off the floor slower than this stays there, in
+/// drawn pixels per second.
+const MIN_BOUNCE: f32 = 100.0;
+
+/// How far the hand must go before it turns back for a shake, in drawn pixels.
+const SHAKE_SWING: f32 = 30.0;
+
+/// How often the hand must turn back within [`SHAKE_TIME`].
+const SHAKE_TURNS: usize = 5;
+const SHAKE_TIME: Duration = Duration::from_millis(1500);
+
+/// How a pet hops off another one that it fell on, in drawn pixels per second.
+const HOP_OFF: Vec2 = Vec2::new(110.0, -250.0);
+
+/// The slowest a thrown pet can move sideways to knock another one away, in drawn
+/// pixels per second.
+const MIN_KNOCK: f32 = 200.0;
+
+/// How much of its sideways speed the thrown pet gives to the other one, and how
+/// much it keeps.
+const KNOCK_GIVEN: f32 = 0.7;
+const KNOCK_KEPT: f32 = 0.1;
+
+/// How fast a pet that is knocked away goes up, in drawn pixels per second.
+const KNOCK_LIFT: f32 = 260.0;
+
+/// How many clicks in a row annoy a pet, and the longest pause between two.
+const ANNOYING_CLICKS: u32 = 5;
+const CLICK_PAUSE: Duration = Duration::from_secs(1);
 
 /// How long a pet passes others by after it met one.
 const MEET_PAUSE: Duration = Duration::from_secs(60);
@@ -59,9 +105,13 @@ enum Place {
     /// Above the floor in an animation that can play there, rising to this y if
     /// there is one.
     Air { to: Option<f32> },
-    /// On its way down, at `speed` screen pixels per second. `then` starts when
-    /// it lands.
-    Falling { speed: f32, then: AnimationId },
+    /// In free fall, at `velocity` in screen pixels per second. `then` starts when
+    /// it lies on the floor. Only a thrown pet bounces there first.
+    Falling {
+        velocity: Vec2,
+        thrown: bool,
+        then: AnimationId,
+    },
     /// In the user's hand, with its feet this far from the pointer.
     Held { feet_offset: Vec2 },
 }
@@ -141,11 +191,69 @@ impl Pet {
 
     /// Lets go of whatever holds the pet up. `then` starts when it lands.
     fn fall(&mut self, then: AnimationId, rng: &mut PetRng) {
-        self.place = Place::Falling { speed: 0.0, then };
-        let drag = self.kind.behaviour.reactions.drag;
-        if self.brain.animation != drag {
-            self.play(drag, rng);
+        self.place = Place::Falling {
+            velocity: Vec2::ZERO,
+            thrown: false,
+            then,
+        };
+        let behaviour = &self.kind.behaviour;
+        if behaviour.get(self.brain.animation).ending().is_some() {
+            self.play(behaviour.reactions.drag, rng);
         }
+    }
+
+    /// Makes the pet fly off at `velocity` in screen pixels per second. `then`
+    /// starts when it lies on the floor.
+    fn throw(&mut self, flight: AnimationId, velocity: Vec2, then: AnimationId, rng: &mut PetRng) {
+        self.facing = if velocity.x < 0.0 {
+            Facing::Left
+        } else {
+            Facing::Right
+        };
+        self.place = Place::Falling {
+            velocity,
+            thrown: true,
+            then,
+        };
+        self.play(flight, rng);
+    }
+
+    /// One step of a fall. Returns whether the pet came to rest on the floor.
+    fn step_fall(&mut self, dt: Duration, screen: &Screen) -> bool {
+        let Place::Falling {
+            velocity, thrown, ..
+        } = &mut self.place
+        else {
+            return false;
+        };
+        let zoom = screen.zoom();
+        let (mut y, down) = step_fall(self.feet.y, velocity.y, zoom, dt);
+        velocity.y = down;
+        if velocity.y < 0.0 && y < screen.ceiling() {
+            y = screen.ceiling().min(self.feet.y);
+            velocity.y *= -BOUNCE;
+        }
+
+        let mut x = self.feet.x + velocity.x * dt.as_secs_f32();
+        let reach = self.kind.strip(self.brain.animation).reach();
+        let left = screen.edge_x(Facing::Left, reach);
+        let right = screen.edge_x(Facing::Right, reach);
+        if (velocity.x < 0.0 && x < left) || (velocity.x > 0.0 && x > right) {
+            (x, self.facing) = if velocity.x < 0.0 {
+                (left, Facing::Right)
+            } else {
+                (right, Facing::Left)
+            };
+            velocity.x *= -BOUNCE;
+        }
+
+        let lands = y >= screen.floor();
+        self.feet = Vec2::new(x, y.min(screen.floor()));
+        let bounces = *thrown && velocity.y * BOUNCE >= MIN_BOUNCE * zoom as f32;
+        if lands && bounces {
+            *velocity *= Vec2::new(SKID, -BOUNCE);
+        }
+        lands && !bounces
     }
 
     fn tick(&mut self, dt: Duration, around: &mut Surroundings) {
@@ -158,13 +266,8 @@ impl Pet {
         let floor = screen.floor();
         match self.place {
             Place::Held { .. } => {}
-            Place::Falling { speed, then } => {
-                let (y, speed) = step_fall(self.feet.y, speed, screen.zoom(), dt);
-                if y < floor {
-                    self.feet.y = y;
-                    self.place = Place::Falling { speed, then };
-                } else {
-                    self.feet.y = floor;
+            Place::Falling { then, .. } => {
+                if self.step_fall(dt, screen) {
                     self.place = Place::Floor { walk: None };
                     self.enter(then, screen, rng);
                 }
@@ -256,6 +359,14 @@ impl Pet {
         greeting.filter(|_| free && self.meet_pause.is_zero())
     }
 
+    /// Whether the user annoyed the pet, so it ignores them for now.
+    fn sulks(&self) -> bool {
+        let annoyed = self.kind.behaviour.reactions.annoy.iter();
+        annoyed
+            .flat_map(WeightedTable::values)
+            .any(|animation| animation == self.brain.animation)
+    }
+
     fn sprite(&self, screen: &Screen) -> Sprite {
         Sprite {
             strip: self.kind.strip(self.brain.animation).clone(),
@@ -267,32 +378,101 @@ impl Pet {
     }
 }
 
+/// How often a drag turned back, along one axis.
+#[derive(Debug, Clone)]
+struct Turns {
+    /// The furthest point since the last turn.
+    furthest: f32,
+    forwards: bool,
+    at: Vec<Duration>,
+}
+
+impl Turns {
+    fn new(start: f32) -> Self {
+        Self {
+            furthest: start,
+            forwards: true,
+            at: Vec::new(),
+        }
+    }
+
+    /// Notes that the drag is at `position` now. A turn counts when it came back by
+    /// `swing`. Returns whether there were enough turns for a shake.
+    fn shakes(&mut self, position: f32, now: Duration, swing: f32) -> bool {
+        if (position > self.furthest) == self.forwards {
+            self.furthest = position;
+        } else if (position - self.furthest).abs() >= swing {
+            self.furthest = position;
+            self.forwards = !self.forwards;
+            self.at.push(now);
+        }
+        self.at.retain(|at| now.saturating_sub(*at) <= SHAKE_TIME);
+        self.at.len() >= SHAKE_TURNS
+    }
+}
+
 /// A press on a pet that has not ended yet.
 #[derive(Debug, Clone)]
 struct Press {
     pet: PetId,
     at: Vec2,
     /// Where the pet was in the last moments of a drag, oldest first.
-    trail: Vec<(Duration, f32)>,
+    trail: Vec<(Duration, Vec2)>,
+    turns: [Turns; 2],
+    /// Whether the user shook the pet.
+    shaken: bool,
 }
 
 impl Press {
-    /// Notes that the pet is at `x` now. Returns whether it just passed `edge` after
-    /// it moved there at `speed` pixels per second or faster.
-    fn slams(&mut self, x: f32, now: Duration, edge: f32, speed: f32) -> bool {
+    fn new(pet: &Pet, at: Vec2) -> Self {
+        Self {
+            pet: pet.id,
+            at,
+            trail: Vec::new(),
+            turns: pet.feet.to_array().map(Turns::new),
+            shaken: false,
+        }
+    }
+
+    /// Notes that the pet is at `feet` now. Returns whether it just passed the x
+    /// `edge` after it moved there at `speed` pixels per second or faster.
+    fn slams(&mut self, feet: Vec2, now: Duration, edge: f32, speed: f32) -> bool {
         self.trail
             .retain(|(at, _)| now.saturating_sub(*at) <= SLAM_MEMORY);
-        let last = self.trail.last().map(|(_, x)| *x);
-        self.trail.push((now, x));
-        let passed = last.is_some_and(|last| (last < edge) != (x < edge));
+        let last = self.trail.last().map(|(_, last)| last.x);
+        self.trail.push((now, feet));
+        let passed = last.is_some_and(|last| (last < edge) != (feet.x < edge));
         passed
             && self.trail.iter().enumerate().any(|(i, (from, start))| {
                 self.trail[i..].iter().any(|(to, end)| {
                     let time = to.saturating_sub(*from);
-                    let towards = (end - start) * (x - start).signum();
+                    let towards = (end.x - start.x) * (feet.x - start.x).signum();
                     time >= SLAM_SAMPLE && towards >= speed * time.as_secs_f32()
                 })
             })
+    }
+
+    /// Notes that the pet is at `feet` now. Returns whether this makes it shaken.
+    fn shakes(&mut self, feet: Vec2, now: Duration, swing: f32) -> bool {
+        let [x, y] = &mut self.turns;
+        // Both must see every move.
+        let shakes = x.shakes(feet.x, now, swing) | y.shakes(feet.y, now, swing);
+        let first = shakes && !self.shaken;
+        self.shaken |= shakes;
+        first
+    }
+
+    /// How fast the pet moves when the user lets go `now`, in pixels per second.
+    /// A hand that stopped first does not throw.
+    fn velocity(&self, now: Duration) -> Vec2 {
+        let recent = |(at, _): &&(Duration, Vec2)| now.saturating_sub(*at) <= THROW_MEMORY;
+        let first = self.trail.iter().find(recent);
+        match (first, self.trail.last()) {
+            (Some((from, start)), Some((to, end))) if *to - *from >= SLAM_SAMPLE => {
+                (end - start) / now.saturating_sub(*from).as_secs_f32()
+            }
+            _ => Vec2::ZERO,
+        }
     }
 }
 
@@ -316,6 +496,8 @@ pub struct World {
     wander: bool,
     press: Option<Press>,
     last_click: Option<(Target, Duration)>,
+    /// The pet that was clicked last, how many times in a row, and when.
+    clicks: Option<(PetId, u32, Duration)>,
 }
 
 impl World {
@@ -329,6 +511,7 @@ impl World {
             wander,
             press: None,
             last_click: None,
+            clicks: None,
         }
     }
 
@@ -411,7 +594,7 @@ impl World {
     }
 
     pub fn tick(&mut self, dt: Duration) {
-        let before: Vec<f32> = self.pets.iter().map(|pet| pet.feet.x).collect();
+        let before: Vec<Vec2> = self.pets.iter().map(|pet| pet.feet).collect();
         let mut around = Surroundings {
             screen: &self.screen,
             wander: self.wander,
@@ -422,9 +605,102 @@ impl World {
         }
         for second in 1..self.pets.len() {
             for first in 0..second {
-                self.meet(first, second, (before[first] - before[second]).abs());
+                self.meet(first, second, (before[first].x - before[second].x).abs());
+                self.land_on(first, second, before[first].y);
+                self.land_on(second, first, before[second].y);
+                self.knock(first, second, &before);
+                self.knock(second, first, &before);
             }
         }
+    }
+
+    /// Squashes the pet `below` if the pet `above`, whose feet were at the height
+    /// `before` until now, just fell on its head. The other one hops off.
+    fn land_on(&mut self, above: usize, below: usize, before: f32) {
+        let [above, below] = self
+            .pets
+            .get_disjoint_mut([above, below])
+            .expect("the two pets are different");
+        let Some(squash) = below.kind.behaviour.reactions.squash else {
+            return;
+        };
+        let free = matches!(below.place, Place::Floor { .. }) && below.brain.animation != squash;
+        let Place::Falling { velocity, .. } = &mut above.place else {
+            return;
+        };
+        let zoom = self.screen.zoom() as f32;
+        let drawing = below.kind.strip(below.brain.animation);
+        let head = below.feet.y - drawing.height() as f32 * zoom;
+        let aside = above.feet.x - below.feet.x;
+        let hits = before <= head && head < above.feet.y;
+        if !(free && hits && aside.abs() <= drawing.reach() as f32 * zoom) {
+            return;
+        }
+        *velocity = HOP_OFF * zoom * Vec2::new(if aside < 0.0 { -1.0 } else { 1.0 }, 1.0);
+        above.feet.y = head;
+        below.enter(squash, &self.screen, &mut self.rng);
+    }
+
+    /// Sends the pet `other` flying if the pet `thrown` just flew into it. The thrown
+    /// one gives its speed away and drops. `before` is where all feet were until now.
+    fn knock(&mut self, thrown: usize, other: usize, before: &[Vec2]) {
+        let was = before[thrown] - before[other];
+        let [thrown, other] = self
+            .pets
+            .get_disjoint_mut([thrown, other])
+            .expect("the two pets are different");
+        let on = &other.kind.behaviour.reactions;
+        let Some(flight) = on.throw else { return };
+        let (squash, landing) = (on.squash, on.after_throw());
+        let zoom = self.screen.zoom() as f32;
+        let flying = thrown.kind.strip(thrown.brain.animation);
+        let standing = other.kind.strip(other.brain.animation);
+        let reach = (flying.reach() + standing.reach()) as f32 * zoom;
+        let head = -(standing.height() as f32 * zoom);
+        let below_head = |feet: Vec2| feet.y > head;
+        let Place::Falling {
+            velocity,
+            thrown: true,
+            ..
+        } = &mut thrown.place
+        else {
+            return;
+        };
+        let free =
+            matches!(other.place, Place::Floor { .. }) && squash != Some(other.brain.animation);
+        let now = thrown.feet - other.feet;
+        let fast = velocity.x.abs() >= MIN_KNOCK * zoom && velocity.x * was.x < 0.0;
+
+        let touched = was.x.abs() <= reach && below_head(was);
+        // A fast pet can be on the other side already.
+        let touches = (now.x.abs() <= reach || now.x * was.x < 0.0) && below_head(now);
+        if !(free && fast && touches && !touched) {
+            return;
+        }
+        let knocked = Vec2::new(velocity.x * KNOCK_GIVEN, -KNOCK_LIFT * zoom);
+        *velocity = Vec2::new(velocity.x * KNOCK_KEPT, velocity.y.min(0.0));
+        other.throw(flight, knocked, landing, &mut self.rng);
+    }
+
+    /// Starts the animation with this name in every pet that has it. A pet that
+    /// falls starts it when it lands, and one in the user's hand does not. Returns
+    /// whether any pet has it.
+    pub fn play(&mut self, name: &str) -> bool {
+        let mut known = false;
+        for pet in &mut self.pets {
+            let Some(animation) = pet.kind.names.get(name).copied() else {
+                continue;
+            };
+            known = true;
+            match &mut pet.place {
+                Place::Held { .. } => {}
+                Place::Falling { then, .. } => *then = animation,
+                Place::Floor { .. } | Place::Air { .. } => {
+                    pet.enter(animation, &self.screen, &mut self.rng);
+                }
+            }
+        }
+        known
     }
 
     /// Lets two pets greet each other if one just walked up to the other, whose
@@ -487,11 +763,7 @@ impl World {
             .pets
             .iter()
             .rfind(|pet| pet.sprite(&self.screen).covers(point))
-            .map(|pet| Press {
-                pet: pet.id,
-                at,
-                trail: Vec::new(),
-            });
+            .map(|pet| Press::new(pet, at));
     }
 
     /// The pointer moved to `to` while it was down. `now` is the time since the app
@@ -523,12 +795,16 @@ impl World {
             let drawing = pet.kind.strip(pet.brain.animation);
             self.screen.edge_x(facing, drawing.reach())
         };
-        let hard = press.slams(pet.feet.x, now, edge, SLAM_SPEED * zoom);
+        let hard = press.slams(pet.feet, now, edge, SLAM_SPEED * zoom);
         if let Some(slam) = pet.kind.behaviour.reactions.slam.filter(|_| hard) {
             pet.facing = facing;
             pet.feet.x = edge;
             pet.fall(slam, &mut self.rng);
             self.press = None;
+        } else if press.shakes(pet.feet, now, SHAKE_SWING * zoom)
+            && let Some(shake) = pet.kind.behaviour.reactions.shake
+        {
+            pet.play(shake, &mut self.rng);
         }
     }
 
@@ -544,23 +820,54 @@ impl World {
             Place::Held { .. } => {
                 let pet = &mut self.pets[index];
                 pet.feet.x = self.screen.clamp_x(pet.feet.x);
-                let height = self.screen.floor() - pet.feet.y;
+                let zoom = self.screen.zoom() as f32;
+                let high = self.screen.floor() - pet.feet.y > CRASH_HEIGHT * zoom;
+                let velocity = press.velocity(now);
+                let fast = velocity.length() >= THROW_SPEED * zoom;
                 let on = &pet.kind.behaviour.reactions;
-                let high = height > CRASH_HEIGHT * self.screen.zoom() as f32;
-                let landing = on.crash.filter(|_| high).unwrap_or(on.drop);
-                pet.fall(landing, &mut self.rng);
+                let flight = on.throw.filter(|_| fast);
+                let landing = if press.shaken && on.shake_drop.is_some() {
+                    on.shake_drop
+                } else if flight.is_some() {
+                    Some(on.after_throw())
+                } else {
+                    on.crash.filter(|_| high)
+                };
+                let landing = landing.unwrap_or(on.drop);
+                if let Some(flight) = flight {
+                    let velocity = velocity.clamp_length_max(MAX_THROW_SPEED * zoom);
+                    pet.throw(flight, velocity, landing, &mut self.rng);
+                } else {
+                    pet.fall(landing, &mut self.rng);
+                }
             }
             Place::Falling { .. } => {}
+            Place::Floor { .. } | Place::Air { .. } if self.pets[index].sulks() => {}
             Place::Floor { .. } | Place::Air { .. } => {
+                let annoying = self.count_click(press.pet, now) >= ANNOYING_CLICKS;
                 let double = self.is_double_click(Target::Pet(press.pet), now);
                 let pet = &mut self.pets[index];
                 let on = &pet.kind.behaviour.reactions;
-                let reaction = if double { on.double_click } else { on.click };
+                let usual = if double { on.double_click } else { on.click };
+                let annoyed = on.annoy.as_ref().filter(|_| annoying);
+                let reaction = annoyed
+                    .map(|choices| choices.pick(self.rng.roll(choices.total())))
+                    .or(usual);
                 if let Some(animation) = reaction {
                     pet.enter(animation, &self.screen, &mut self.rng);
                 }
             }
         }
+    }
+
+    /// Notes a click on a pet, and returns how many there were in a row.
+    fn count_click(&mut self, pet: PetId, now: Duration) -> u32 {
+        let before = self
+            .clicks
+            .filter(|(last, _, at)| *last == pet && now.saturating_sub(*at) <= CLICK_PAUSE);
+        let count = before.map_or(1, |(_, count, _)| count + 1);
+        self.clicks = (count < ANNOYING_CLICKS).then_some((pet, count, now));
+        count
     }
 
     /// Notes a click, and returns whether it is the second one of a double click.
@@ -580,7 +887,7 @@ impl World {
         let nearest = self
             .pets
             .iter_mut()
-            .filter(|pet| matches!(pet.place, Place::Floor { .. }))
+            .filter(|pet| matches!(pet.place, Place::Floor { .. }) && !pet.sulks())
             .filter_map(|pet| {
                 let on = &pet.kind.behaviour.reactions;
                 let hurry = on.double_summon.filter(|_| double);
@@ -603,7 +910,7 @@ impl World {
 mod tests {
     use super::*;
     use crate::core::animation::Fps;
-    use crate::core::behaviour::{Animation, Behaviour, Exit, Reactions, WeightedTable};
+    use crate::core::behaviour::{Animation, Behaviour, Exit, Reactions};
     use crate::core::kind::Strip;
     use crate::core::movement::Speed;
     use crate::core::rng::Seed;
@@ -625,6 +932,12 @@ mod tests {
     const GREET: AnimationId = AnimationId(10);
     const CRASH: AnimationId = AnimationId(11);
     const SLAM: AnimationId = AnimationId(12);
+    const FLY: AnimationId = AnimationId(13);
+    const DIZZY: AnimationId = AnimationId(14);
+    const REEL: AnimationId = AnimationId(15);
+    const FLAT: AnimationId = AnimationId(16);
+    const SULK: AnimationId = AnimationId(17);
+    const POUT: AnimationId = AnimationId(18);
     const TICK: Duration = Duration::from_millis(33);
 
     /// A drawing that fills the canvas up to `reach` pixels in front of its middle.
@@ -656,18 +969,16 @@ mod tests {
             min: hour,
             max: hour,
         };
+        let unending = || Animation {
+            exit: Exit::Release,
+            ..animation(idle, IDLE)
+        };
         let walk = |to| Ending::Arrived { speed, to };
         let animations = vec![
             (animation(idle, IDLE), strip(48)),
             (animation(walk(Destination::Anywhere), IDLE), strip(48)),
             (animation(Ending::Played, IDLE), strip(48)),
-            (
-                Animation {
-                    exit: Exit::Release,
-                    ..animation(idle, IDLE)
-                },
-                strip(48),
-            ),
+            (unending(), strip(48)),
             (animation(Ending::Played, IDLE), strip(48)),
             (animation(walk(Destination::Edge), BONK), strip(30)),
             (animation(Ending::Played, WAIT), strip(20)),
@@ -677,6 +988,12 @@ mod tests {
             (animation(Ending::Played, WAIT), strip(24)),
             (animation(Ending::Played, WAIT), strip(48)),
             (animation(Ending::Played, WAIT), strip(48)),
+            (unending(), strip(40)),
+            (unending(), strip(48)),
+            (animation(Ending::Played, WAIT), strip(48)),
+            (animation(idle, IDLE), strip(48)),
+            (animation(idle, IDLE), strip(48)),
+            (animation(idle, IDLE), strip(48)),
         ];
         let (animations, strips) = animations.into_iter().unzip();
         let reactions = Reactions {
@@ -687,6 +1004,11 @@ mod tests {
             double_click: Some(HOP),
             crash: Some(CRASH),
             slam: Some(SLAM),
+            throw: Some(FLY),
+            shake: Some(DIZZY),
+            shake_drop: Some(REEL),
+            squash: Some(FLAT),
+            annoy: WeightedTable::new(vec![(SULK, NonZeroU16::MIN), (POUT, NonZeroU16::MIN)]),
             summon: Some(WALK),
             double_summon: Some(RUN),
             meet: Some(GREET),
@@ -695,6 +1017,7 @@ mod tests {
             name: PetName::new(name).expect("test names are valid"),
             behaviour: Behaviour::new(animations, reactions),
             strips,
+            names: [("wave".to_string(), WAVE)].into(),
         })
     }
 
@@ -986,6 +1309,233 @@ mod tests {
             world.drag(body(x), Duration::from_secs(1));
         }
         assert!(matches!(world.pets[0].place, Place::Held { .. }));
+    }
+
+    /// Drags a pet by `step` every 8 ms, 20 times, and lets go `wait` later.
+    fn fling(world: &mut World, from: Vec2, step: Vec2, wait: Duration) {
+        world.press(from);
+        let mut now = Duration::ZERO;
+        for i in 1..=20 {
+            now = Duration::from_millis(8 * i);
+            world.drag(from + step * i as f32, now);
+        }
+        world.release(now + wait);
+    }
+
+    #[test]
+    fn a_thrown_pet_flies_bounces_and_lands() {
+        for side in [1.0, -1.0] {
+            let mut world = world(&[1_000.0]);
+            fling(
+                &mut world,
+                body(1_000.0),
+                Vec2::new(side * 6.0, -6.0),
+                Duration::ZERO,
+            );
+            assert_eq!(animations(&world), [FLY]);
+            let start = world.pets[0].feet;
+            let (mut highest, mut bounces, mut falling) = (start.y, 0, false);
+            while world.pets[0].brain.animation == FLY {
+                let y = world.pets[0].feet.y;
+                world.tick(TICK);
+                let now = world.pets[0].feet.y;
+                highest = highest.min(now);
+                bounces += u32::from(falling && now < y);
+                falling = now > y;
+                assert!((40.0..=1_960.0).contains(&world.pets[0].feet.x));
+                assert!(now <= 1_000.0);
+            }
+            assert!(highest < start.y, "it flew up first");
+            assert!(bounces >= 2, "it bounced {bounces} times");
+            assert!((world.pets[0].feet.x - start.x) * side > 300.0);
+            assert_eq!(animations(&world), [SLAM]);
+        }
+    }
+
+    #[test]
+    fn a_thrown_pet_knocks_another_away_and_drops() {
+        for side in [1.0, -1.0] {
+            let from = 1_000.0 - side * 500.0;
+            let mut world = world(&[1_000.0, from]);
+            fling(
+                &mut world,
+                body(from),
+                Vec2::new(side * 6.0, -2.0),
+                Duration::ZERO,
+            );
+            tick_until(&mut world, 0, FLY);
+            let hit = world.pets[1].feet.x;
+            tick_until(&mut world, 1, SLAM);
+            let dropped = (world.pets[1].feet.x - hit) * side;
+            assert!((0.0..100.0).contains(&dropped), "{dropped}");
+            assert!(
+                (world.pets[1].feet.x - 1_000.0) * side < 0.0,
+                "it stays in front"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pet_that_flies_over_another_does_not_touch_it() {
+        let mut world = world(&[1_000.0, 500.0]);
+        fling(
+            &mut world,
+            body(500.0),
+            Vec2::new(6.0, -8.0),
+            Duration::ZERO,
+        );
+        while world.pets[1].feet.x < 1_200.0 {
+            world.tick(TICK);
+            assert_eq!(world.pets[0].brain.animation, IDLE);
+        }
+    }
+
+    #[test]
+    fn a_dropped_pet_knocks_nobody_away() {
+        let mut world = world(&[1_000.0, 500.0]);
+        world.press(body(500.0));
+        world.drag(body(950.0) - Vec2::new(0.0, 50.0), Duration::ZERO);
+        world.release(Duration::from_secs(1));
+        tick_until(&mut world, 1, IDLE);
+        assert_eq!(world.pets[0].brain.animation, IDLE);
+    }
+
+    #[test]
+    fn a_hand_that_stops_first_does_not_throw() {
+        let mut world = world(&[1_000.0]);
+        let wait = Duration::from_millis(200);
+        fling(&mut world, body(1_000.0), Vec2::new(6.0, -1.0), wait);
+        assert_eq!(animations(&world), [HELD]);
+    }
+
+    #[test]
+    fn a_thrown_pet_stays_on_the_screen() {
+        for step in [
+            Vec2::new(40.0, -40.0),
+            Vec2::new(-40.0, -40.0),
+            Vec2::new(0.0, -45.0),
+        ] {
+            for dt in [TICK, Duration::from_millis(250)] {
+                let mut world = world(&[1_000.0]);
+                fling(&mut world, body(1_000.0), step / 2.0, Duration::ZERO);
+                // Above the top, it goes no higher.
+                let top = world.pets[0].feet.y.min(CANVAS as f32);
+                for _ in 0..1_000 {
+                    world.tick(dt);
+                    let feet = world.pets[0].feet;
+                    assert!((40.0..=1_960.0).contains(&feet.x), "{feet}");
+                    assert!((top..=1_000.0).contains(&feet.y), "{feet}");
+                }
+                assert!(matches!(world.pets[0].place, Place::Floor { .. }));
+            }
+        }
+    }
+
+    /// Moves a held pet to and fro along `swing`, and turns back every 100 ms.
+    fn shake(world: &mut World, swing: Vec2, turns: u64) -> Duration {
+        world.press(body(1_000.0));
+        let mut now = Duration::ZERO;
+        for i in 0..turns * 10 {
+            now = Duration::from_millis(10 * i);
+            let phase = (i % 20) as f32 / 10.0;
+            world.drag(body(1_000.0) + swing * (1.0 - (phase - 1.0).abs()), now);
+        }
+        now
+    }
+
+    #[test]
+    fn a_shaken_pet_is_dizzy_until_after_it_lands() {
+        for swing in [Vec2::new(60.0, 0.0), Vec2::new(0.0, -60.0)] {
+            let mut world = world(&[1_000.0]);
+            let now = shake(&mut world, swing, 8);
+            assert_eq!(animations(&world), [DIZZY]);
+            world.release(now + Duration::from_secs(5));
+            assert_eq!(animations(&world), [DIZZY]);
+            tick_until(&mut world, 0, REEL);
+        }
+    }
+
+    #[test]
+    fn small_or_few_swings_are_not_a_shake() {
+        for (swing, turns) in [(20.0, 30), (200.0, 4)] {
+            let mut world = world(&[1_000.0]);
+            shake(&mut world, Vec2::new(swing, 0.0), turns);
+            assert_eq!(animations(&world), [HELD]);
+        }
+    }
+
+    #[test]
+    fn a_pet_that_falls_on_another_squashes_it_and_hops_off() {
+        for (x, side) in [(980.0, -1.0), (1_020.0, 1.0)] {
+            let mut world = world(&[1_000.0, 500.0]);
+            world.press(body(500.0));
+            world.drag(Vec2::new(x, 500.0), Duration::ZERO);
+            world.release(Duration::from_secs(1));
+            tick_until(&mut world, 0, FLAT);
+            assert_eq!(world.pets[1].feet.y, 1_000.0 - CANVAS as f32);
+            tick_until(&mut world, 1, CRASH);
+            assert!((world.pets[1].feet.x - 1_000.0) * side > 60.0);
+            assert_eq!(world.pets[0].feet, Vec2::new(1_000.0, 1_000.0));
+        }
+    }
+
+    #[test]
+    fn a_pet_that_falls_beside_another_does_not_touch_it() {
+        let mut world = world(&[1_000.0, 500.0]);
+        world.press(body(500.0));
+        world.drag(Vec2::new(1_060.0, 500.0), Duration::ZERO);
+        world.release(Duration::from_secs(1));
+        tick_until(&mut world, 1, CRASH);
+        assert_eq!(world.pets[0].brain.animation, IDLE);
+    }
+
+    #[test]
+    fn five_quick_clicks_annoy_a_pet_in_one_of_its_ways() {
+        let xs: Vec<f32> = (0..15).map(|i| 100.0 + 120.0 * i as f32).collect();
+        let mut world = world(&xs);
+        for (pet, x) in xs.iter().enumerate() {
+            let start = pet as u64 * 10_000;
+            for i in 0..4 {
+                click(&mut world, *x, start + i * 400);
+                assert_eq!(world.pets[pet].brain.animation, WAVE);
+            }
+            click(&mut world, *x, start + 1_600);
+            let annoyed = world.pets[pet].brain.animation;
+            assert!([SULK, POUT].contains(&annoyed));
+            click(&mut world, *x, start + 1_700);
+            assert_eq!(
+                world.pets[pet].brain.animation, annoyed,
+                "it ignores clicks"
+            );
+        }
+        let all = animations(&world);
+        assert!(all.contains(&SULK) && all.contains(&POUT), "{all:?}");
+        world.summon(1_500.0, Duration::from_secs(1_000));
+        assert_eq!(animations(&world), all, "nobody comes");
+    }
+
+    #[test]
+    fn slow_clicks_do_not_annoy_a_pet() {
+        let mut world = world(&[500.0]);
+        for i in 0..20 {
+            click(&mut world, 500.0, i * 1_100);
+            assert_eq!(animations(&world), [WAVE]);
+        }
+    }
+
+    #[test]
+    fn an_animation_can_be_started_by_its_name() {
+        let mut world = world(&[500.0, 1_000.0]);
+        assert!(!world.play("nothing"));
+        assert_eq!(animations(&world), [IDLE, IDLE]);
+        world.press(body(500.0));
+        world.drag(Vec2::new(500.0, 500.0), Duration::ZERO);
+        assert!(world.play("wave"));
+        assert_eq!(animations(&world), [HELD, WAVE]);
+        world.release(Duration::from_secs(1));
+        assert!(world.play("wave"));
+        assert_eq!(world.pets[0].brain.animation, HELD);
+        tick_until(&mut world, 0, WAVE);
     }
 
     #[test]

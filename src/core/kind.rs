@@ -1,6 +1,7 @@
 //! A kind of pet: its name, its pictures and what it can do.
 
 use glam::IVec2;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path};
 use std::sync::Arc;
@@ -43,6 +44,8 @@ pub struct Strip {
     frames: u32,
     /// See [`Strip::reach`].
     reach: i32,
+    /// See [`Strip::height`].
+    height: u32,
     /// RGBA with straight alpha, row by row across the whole strip.
     rgba: Vec<u8>,
 }
@@ -64,15 +67,19 @@ impl Strip {
         if !(Self::fits(width, height) && complete()) {
             return None;
         }
-        let drawn = rgba.iter().skip(3).step_by(4).enumerate();
+        let alphas = rgba.iter().skip(3).step_by(4).enumerate();
+        let drawn = alphas.filter(|(_, alpha)| **alpha > 0);
         let front = drawn
-            .filter(|(_, alpha)| **alpha > 0)
+            .clone()
             .map(|(index, _)| index as i32 % CANVAS as i32 + 1)
             .max();
+        // The pixels go row by row, so the first one is in the top row.
+        let top = drawn.map(|(index, _)| index as u32 / width).next();
         let middle = CANVAS as i32 / 2;
         Some(Self {
             frames: width / CANVAS,
             reach: front.unwrap_or(middle) - middle,
+            height: CANVAS - top.unwrap_or(CANVAS),
             rgba,
         })
     }
@@ -81,6 +88,12 @@ impl Strip {
     /// in the frame where it reaches furthest.
     pub fn reach(&self) -> i32 {
         self.reach
+    }
+
+    /// How many pixels the drawing reaches above the bottom of the canvas, in the
+    /// frame where it is the tallest.
+    pub fn height(&self) -> u32 {
+        self.height
     }
 
     pub fn frames(&self) -> u32 {
@@ -115,6 +128,8 @@ pub struct PetKind {
     pub behaviour: Behaviour,
     /// One strip per animation, in the order of [`Behaviour::animations`].
     pub strips: Vec<Arc<Strip>>,
+    /// The animations that a pet on the floor can start, by name.
+    pub names: BTreeMap<String, AnimationId>,
 }
 
 impl PetKind {
@@ -202,6 +217,16 @@ mod tests {
         assert_eq!(strip().reach(), -47, "only its leftmost column is drawn");
         let full = Strip::new(96, 96, vec![255; 96 * 96 * 4]).expect("it is one frame");
         assert_eq!(full.reach(), 48);
+    }
+
+    #[test]
+    fn height_is_measured_from_the_bottom_to_the_top() {
+        let drawn_from = |top: usize| {
+            let mut rgba = vec![0; 96 * 96 * 4];
+            rgba[top * 96 * 4..].fill(255);
+            Strip::new(96, 96, rgba).expect("it is one frame").height()
+        };
+        assert_eq!([0, 90, 96].map(drawn_from), [96, 6, 0]);
     }
 
     #[test]

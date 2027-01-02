@@ -17,10 +17,10 @@ use crate::core::rng::PetRng;
 use crate::core::screen::{PetScale, Screen, Surface};
 use crate::core::world::World;
 use crate::kind;
+use crate::shell::control::Control;
 use crate::shell::folder;
 use crate::shell::gallery::Gallery;
 use crate::shell::login;
-use crate::shell::quit::{self, QuitFlag};
 use crate::shell::tray::{Command, Switches, Tray};
 use crate::shell::watch::FolderWatch;
 
@@ -50,7 +50,7 @@ pub struct App {
     gallery: Gallery,
     pets_folder: Option<FolderWatch>,
     tray: Option<Tray>,
-    quit: QuitFlag,
+    control: Control,
     started: Instant,
     last_tick: Instant,
 }
@@ -72,7 +72,7 @@ impl App {
             pets_folder: FolderWatch::new(&paths.pets),
             paths,
             tray: Tray::new(),
-            quit: quit::listen(),
+            control: Control::listen(),
             started: now,
             last_tick: now,
         };
@@ -133,7 +133,11 @@ impl App {
         for command in commands {
             self.run(command)?;
         }
-        if self.quit.raised() {
+        for play in self.control.plays() {
+            let known = self.world.play(&play.animation);
+            play.answer(known);
+        }
+        if self.control.must_quit() {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())

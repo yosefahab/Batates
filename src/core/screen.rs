@@ -71,6 +71,11 @@ impl Screen {
         self.surface.floor as f32
     }
 
+    /// How high feet can be with the whole canvas below the top of the screen.
+    pub fn ceiling(&self) -> f32 {
+        (self.surface.top + CANVAS * self.zoom) as f32
+    }
+
     /// The nearest x where a whole pet fits on the screen.
     pub fn clamp_x(&self, x: f32) -> f32 {
         let (min, max) = self.walkable();
@@ -114,7 +119,7 @@ impl Screen {
     /// at least its own height, unless the top of the screen is closer.
     pub fn heights(&self, y: f32) -> (f32, f32) {
         let canvas = (CANVAS * self.zoom) as f32;
-        let highest = (self.surface.top as f32 + canvas).min(y);
+        let highest = self.ceiling().min(y);
         (highest, (y - canvas).max(highest))
     }
 

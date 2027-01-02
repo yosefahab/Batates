@@ -86,7 +86,7 @@ fps = 10
 once = true
 next = { idle = 1 }
 
-# You drop him from high up, or hit the edge of the screen with him.
+# You drop him from high up, or throw him or hit the edge of the screen with him.
 
 [animations.crash]
 fps = 10
@@ -94,6 +94,39 @@ once = true
 next = { idle = 1 }
 
 [animations.slam]
+fps = 10
+once = true
+next = { idle = 1 }
+
+# You throw him, shake him, drop another pet on him, or click him too often.
+
+[animations.tumble]
+fps = 16
+
+[animations.shaken]
+fps = 9
+
+[animations.stagger]
+fps = 10
+once = true
+next = { idle = 1 }
+
+[animations.squash]
+fps = 10
+once = true
+next = { angry = 1 }
+
+[animations.angry]
+fps = 10
+once = true
+next = { idle = 1 }
+
+[animations.sign]
+fps = 10
+once = true
+next = { idle = 1 }
+
+[animations.potato]
 fps = 10
 once = true
 next = { idle = 1 }
@@ -149,8 +182,13 @@ drag = "drag"
 drop = "idle"
 crash = "crash"
 slam = "slam"
+throw = "tumble"
+shake = "shaken"
+shake_drop = "stagger"
+squash = "squash"
 click = "hello"
 double_click = "hop"
+annoy = { angry = 1, sign = 1, potato = 1 }
 summon = "walk"
 double_summon = "dash"
 meet = "high_five"
