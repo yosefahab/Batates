@@ -34,12 +34,14 @@ impl PetBrain {
 /// if the current one ended.
 ///
 /// `played` says that the last frame was shown, and `arrived` that the pet has
-/// no walk target left. Only the current animation's own ending can end it.
+/// nowhere left to go. Only the current animation's own ending can end it.
+/// Without `wander` the pet stays in its place, as long as there is such a choice.
 pub fn step_brain(
     brain: &mut PetBrain,
     behaviour: &Behaviour,
     played: bool,
     arrived: bool,
+    wander: bool,
     dt: Duration,
     rng: &mut PetRng,
 ) -> Option<AnimationId> {
@@ -52,17 +54,25 @@ pub fn step_brain(
             brain.remaining.is_zero()
         }
         Ending::Played => played,
-        Ending::Arrived { .. } => arrived,
+        Ending::Arrived { .. } | Ending::Risen { .. } => arrived,
     };
-    ended.then(|| next.pick(rng.roll(next.total())))
+    ended.then(|| {
+        let calm = if wander {
+            None
+        } else {
+            behaviour.calm_choices(next)
+        };
+        let choices = calm.as_ref().unwrap_or(next);
+        choices.pick(rng.roll(choices.total()))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::animation::Fps;
-    use crate::core::behaviour::{Animation, Reactions, WeightedTable};
-    use crate::core::movement::WalkSpeed;
+    use crate::core::behaviour::{Animation, Destination, Reactions, WeightedTable};
+    use crate::core::movement::Speed;
     use crate::core::rng::Seed;
     use std::num::NonZeroU16;
 
@@ -76,6 +86,7 @@ mod tests {
         let animation = |exit| Animation {
             frames: 4,
             fps: Fps::new(12).expect("12 is a valid frame rate"),
+            airborne: false,
             exit,
         };
         let then = |ending, next: AnimationId| {
@@ -85,8 +96,8 @@ mod tests {
                 next: next.expect("the table has an entry"),
             })
         };
-        Behaviour {
-            animations: vec![
+        Behaviour::new(
+            vec![
                 then(
                     Ending::Timed {
                         min: Duration::from_secs(1),
@@ -97,21 +108,23 @@ mod tests {
                 then(Ending::Played, IDLE),
                 then(
                     Ending::Arrived {
-                        speed: WalkSpeed::new(60.0).expect("60 is a valid speed"),
+                        speed: Speed::new(60.0).expect("60 is a valid speed"),
+                        to: Destination::Anywhere,
                     },
                     JUMP,
                 ),
                 animation(Exit::Release),
             ],
-            reactions: Reactions {
+            Reactions {
                 start: IDLE,
                 drag: HELD,
                 drop: IDLE,
                 click: None,
                 double_click: None,
                 summon: None,
+                meet: None,
             },
-        }
+        )
     }
 
     /// Ticks a brain in `start` until it leaves, for at most 1000 ticks.
@@ -119,8 +132,12 @@ mod tests {
         let behaviour = behaviour();
         let mut rng = PetRng::from_seed(Seed(1));
         let mut brain = PetBrain::new(start, &behaviour, &mut rng);
-        (1..=1_000)
-            .find(|_| step_brain(&mut brain, &behaviour, played, arrived, TICK, &mut rng).is_some())
+        (1..=1_000).find(|_| {
+            step_brain(
+                &mut brain, &behaviour, played, arrived, true, TICK, &mut rng,
+            )
+            .is_some()
+        })
     }
 
     #[test]

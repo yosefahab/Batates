@@ -36,6 +36,7 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
 objc2-quartz-core = "0.3"
+objc2-service-management = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # tray-icon's Linux backend is built on gtk but does not initialize it or run

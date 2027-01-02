@@ -1,14 +1,14 @@
-//! Walking and falling, as pure functions.
+//! Walking, rising and falling, as pure functions.
 
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-/// How fast a pet walks, in drawn pixels per second.
+/// How fast a pet walks or rises, in drawn pixels per second.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WalkSpeed(f32);
+pub struct Speed(f32);
 
-impl WalkSpeed {
-    /// The slowest and the fastest walk a pet may ask for.
+impl Speed {
+    /// The slowest and the fastest speed a pet may ask for.
     pub const RANGE: RangeInclusive<f32> = 1.0..=1000.0;
 
     /// Returns `None` outside [`Self::RANGE`], which includes NaN.
@@ -32,14 +32,14 @@ pub enum Facing {
     Left,
 }
 
-/// Moves `x` towards `target` without passing it.
-pub fn step_towards(x: f32, target: f32, speed: f32, dt: Duration) -> f32 {
+/// Moves `from` towards `target` without passing it.
+pub fn step_towards(from: f32, target: f32, speed: f32, dt: Duration) -> f32 {
     let step = speed * dt.as_secs_f32();
-    let distance = target - x;
+    let distance = target - from;
     if distance.abs() <= step {
         target
     } else {
-        x + step.copysign(distance)
+        from + step.copysign(distance)
     }
 }
 
@@ -62,15 +62,15 @@ mod tests {
     #[test]
     fn unusable_speeds_are_rejected() {
         for bad in [0.0, -5.0, 0.5, 1000.5, f32::INFINITY, f32::NAN] {
-            assert_eq!(WalkSpeed::new(bad), None, "{bad}");
+            assert_eq!(Speed::new(bad), None, "{bad}");
         }
-        assert!(WalkSpeed::new(1.0).is_some());
-        assert!(WalkSpeed::new(1000.0).is_some());
+        assert!(Speed::new(1.0).is_some());
+        assert!(Speed::new(1000.0).is_some());
     }
 
     #[test]
     fn a_larger_pet_covers_more_ground() {
-        let speed = WalkSpeed::new(30.0).expect("30 is a valid speed");
+        let speed = Speed::new(30.0).expect("30 is a valid speed");
         assert_eq!(speed.on_screen(2), 60.0);
         assert_eq!(speed.on_screen(4), 120.0);
     }

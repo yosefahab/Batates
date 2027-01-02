@@ -7,6 +7,7 @@
 use glam::{IVec2, UVec2, Vec2};
 
 use super::kind::CANVAS;
+use super::movement::Facing;
 
 /// How large the user wants the pets, in logical pixels per drawn pixel.
 ///
@@ -30,6 +31,8 @@ impl PetScale {
 pub struct Surface {
     /// Size of the overlay in screen pixels.
     pub size: UVec2,
+    /// The y coordinate that pets stay below, such as the end of a menu bar.
+    pub top: u32,
     /// The y coordinate that pets stand on, such as the top of a taskbar.
     pub floor: u32,
     /// Screen pixels per logical pixel.
@@ -86,6 +89,35 @@ impl Screen {
         }
     }
 
+    /// The x of a pet whose drawing touches the edge it faces. `reach` is the
+    /// [reach](super::kind::Strip::reach) of that drawing.
+    pub fn edge_x(&self, facing: Facing, reach: i32) -> f32 {
+        let reach = (reach * self.zoom as i32) as f32;
+        match facing {
+            Facing::Right => self.surface.size.x as f32 - reach,
+            Facing::Left => reach,
+        }
+    }
+
+    /// The edge a pet at `x` runs to, for a `roll` from 0 to 1. The further edge
+    /// is the likelier one, and a pet at an edge always runs to the other.
+    pub fn pick_edge(&self, x: f32, roll: f32) -> Facing {
+        let (min, max) = self.walkable();
+        if min + roll * (max - min) >= x {
+            Facing::Right
+        } else {
+            Facing::Left
+        }
+    }
+
+    /// The highest and the lowest y that feet at `y` can rise to. A pet rises by
+    /// at least its own height, unless the top of the screen is closer.
+    pub fn heights(&self, y: f32) -> (f32, f32) {
+        let canvas = (CANVAS * self.zoom) as f32;
+        let highest = (self.surface.top as f32 + canvas).min(y);
+        (highest, (y - canvas).max(highest))
+    }
+
     /// The top-left pixel of the canvas of a pet whose feet are at `feet`.
     pub fn canvas_origin(&self, feet: Vec2) -> IVec2 {
         let side = (CANVAS * self.zoom) as f32;
@@ -102,6 +134,7 @@ mod tests {
     fn screen(scale: f32, pets: u32, grid: u32) -> Screen {
         let surface = Surface {
             size: UVec2::new(2000, 1000),
+            top: 30,
             floor: 900,
             scale,
             grid,
@@ -141,11 +174,41 @@ mod tests {
     fn a_narrow_screen_keeps_pets_in_the_middle() {
         let surface = Surface {
             size: UVec2::new(50, 50),
+            top: 0,
             floor: 50,
             scale: 1.0,
             grid: 1,
         };
         let screen = Screen::new(surface, PetScale(1));
         assert_eq!(screen.clamp_x(1000.0), 25.0);
+        assert_eq!(
+            screen.heights(50.0),
+            (50.0, 50.0),
+            "there is no room to rise"
+        );
+    }
+
+    #[test]
+    fn a_drawing_touches_the_edge_it_faces() {
+        let screen = screen(1.0, 2, 1);
+        assert_eq!(screen.edge_x(Facing::Right, 20), 1960.0);
+        assert_eq!(screen.edge_x(Facing::Left, 20), 40.0);
+    }
+
+    #[test]
+    fn a_pet_at_an_edge_runs_to_the_other_one() {
+        let screen = screen(1.0, 2, 1);
+        for roll in [0.0, 0.5, 0.99] {
+            assert_eq!(screen.pick_edge(20.0, roll), Facing::Right);
+            assert_eq!(screen.pick_edge(1980.0, roll), Facing::Left);
+        }
+    }
+
+    #[test]
+    fn pets_rise_by_their_own_height_and_stay_below_the_top() {
+        let screen = screen(1.0, 1, 1);
+        assert_eq!(screen.heights(900.0), (126.0, 804.0));
+        assert_eq!(screen.heights(200.0), (126.0, 126.0));
+        assert_eq!(screen.heights(100.0), (100.0, 100.0));
     }
 }

@@ -244,6 +244,7 @@ impl Window {
         };
         Ok(Surface {
             size: IVec2::new(width, height).max(IVec2::ONE).as_uvec2(),
+            top: work_area.top.clamp(0, height.max(1)) as u32,
             floor: work_area.bottom.clamp(1, height.max(1)) as u32,
             scale: dpi as f32 / BASE_DPI,
             grid: 1,

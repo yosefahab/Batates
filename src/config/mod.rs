@@ -63,6 +63,7 @@ pub struct RawApp {
 #[serde(deny_unknown_fields)]
 pub struct RawBehavior {
     pub click_to_summon: Option<bool>,
+    pub wander: Option<bool>,
     pub double_click_ms: Option<u64>,
 }
 
@@ -74,6 +75,8 @@ pub struct Config {
     pub scale: PetScale,
     pub seed: Seed,
     pub click_to_summon: bool,
+    /// Whether pets go anywhere by themselves.
+    pub wander: bool,
     /// Two clicks closer together than this are a double click.
     pub double_click: Duration,
 }
@@ -85,6 +88,7 @@ impl Default for Config {
             scale: PetScale::new(2).expect("2 is a valid scale"),
             seed: Seed(0),
             click_to_summon: true,
+            wander: true,
             double_click: Duration::from_millis(250),
         }
     }
@@ -116,6 +120,10 @@ impl TryFrom<RawConfig> for Config {
 
         if let Some(click_to_summon) = raw.behavior.click_to_summon {
             config.click_to_summon = click_to_summon;
+        }
+
+        if let Some(wander) = raw.behavior.wander {
+            config.wander = wander;
         }
 
         if let Some(ms) = raw.behavior.double_click_ms {
@@ -156,52 +164,79 @@ pub fn load_config(path: &Path) -> Result<Option<Config>, ConfigError> {
     Config::try_from(raw).map(Some)
 }
 
-/// Why the list of pets could not be saved.
+/// Why a setting could not be saved.
 #[derive(Debug, Error)]
 pub enum SaveError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Parse(#[from] toml_edit::TomlError),
-    #[error("`app` is not a table")]
-    AppIsNotATable,
+    #[error("`{0}` is not a table")]
+    NotATable(&'static str),
 }
 
-/// Writes the pets on screen to the config file and leaves the rest of the file
-/// as it is. Creates the file if there is none.
-pub fn save_pets<'a>(
-    path: &Path,
-    pets: impl Iterator<Item = &'a PetName>,
-) -> Result<(), SaveError> {
+/// A setting that the tray menu can change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Setting {
+    Pets(Vec<PetName>),
+    ClickToSummon(bool),
+    Wander(bool),
+}
+
+impl Setting {
+    /// The table and the key of this setting in the file.
+    fn key(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Pets(_) => ("app", "pets"),
+            Self::ClickToSummon(_) => ("behavior", "click_to_summon"),
+            Self::Wander(_) => ("behavior", "wander"),
+        }
+    }
+
+    fn value(&self) -> toml_edit::Value {
+        match self {
+            Self::Pets(names) => {
+                let names = names.iter().map(PetName::as_str);
+                names.collect::<toml_edit::Array>().into()
+            }
+            Self::ClickToSummon(on) | Self::Wander(on) => (*on).into(),
+        }
+    }
+}
+
+/// Writes one setting to the config file and leaves the rest of the file as it
+/// is. Creates the file if there is none.
+pub fn save(path: &Path, setting: &Setting) -> Result<(), SaveError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
     };
-    let text = with_pets(&text, pets)?;
+    let text = with_setting(&text, setting)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     Ok(std::fs::write(path, text)?)
 }
 
-/// The text of a config file with its list of pets replaced.
-fn with_pets<'a>(text: &str, pets: impl Iterator<Item = &'a PetName>) -> Result<String, SaveError> {
+/// The text of a config file with one setting replaced.
+fn with_setting(text: &str, setting: &Setting) -> Result<String, SaveError> {
+    let (table_name, key) = setting.key();
     let mut document: toml_edit::DocumentMut = text.parse()?;
-    let app = document
-        .entry("app")
+    let table = document
+        .entry(table_name)
         .or_insert(toml_edit::table())
         .as_table_like_mut()
-        .ok_or(SaveError::AppIsNotATable)?;
-    let mut list = toml_edit::Value::from(pets.map(PetName::as_str).collect::<toml_edit::Array>());
-    match app.get_mut("pets").and_then(toml_edit::Item::as_value_mut) {
+        .ok_or(SaveError::NotATable(table_name))?;
+    let mut value = setting.value();
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
         Some(old) => {
-            // Keeps a comment that follows the list.
-            *list.decor_mut() = old.decor().clone();
-            *old = list;
+            // Keeps a comment that follows the value.
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
         }
         None => {
-            app.insert("pets", toml_edit::Item::Value(list));
+            table.insert(key, toml_edit::Item::Value(value));
         }
     }
     Ok(document.to_string())
@@ -242,7 +277,7 @@ mod tests {
         let config = parse("").expect("empty is valid");
         assert_eq!(names(&config), ["tato"]);
         assert_eq!(Some(config.scale), PetScale::new(2));
-        assert!(config.click_to_summon);
+        assert!(config.click_to_summon && config.wander);
     }
 
     #[test]
@@ -267,6 +302,7 @@ mod tests {
 
             [behavior]
             click_to_summon = false
+            wander = false
             double_click_ms = 300
             "#,
         )
@@ -274,7 +310,7 @@ mod tests {
         assert_eq!(names(&config), ["frank", "finn", "finn"]);
         assert_eq!(Some(config.scale), PetScale::new(3));
         assert_eq!(config.seed, Seed(99));
-        assert!(!config.click_to_summon);
+        assert!(!config.click_to_summon && !config.wander);
         assert_eq!(config.double_click, Duration::from_millis(300));
     }
 
@@ -333,8 +369,9 @@ mod tests {
 
     #[test]
     fn saving_the_pets_keeps_the_rest_of_the_file() {
-        let names = [name("finn"), name("tato")];
-        let save = |text| with_pets(text, names.iter()).expect("the file is valid");
+        let names = vec![name("finn"), name("tato")];
+        let setting = Setting::Pets(names.clone());
+        let save = |text| with_setting(text, &setting).expect("the file is valid");
         assert_eq!(
             save("# mine\n[app]\npets = [\"felix\"] # friends\nscale = 3\n"),
             "# mine\n[app]\npets = [\"finn\", \"tato\"] # friends\nscale = 3\n"
@@ -351,9 +388,19 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_edited_is_not_overwritten() {
-        let pets = [name("finn")];
-        assert!(with_pets("[app", pets.iter()).is_err());
-        assert!(with_pets("app = 1", pets.iter()).is_err());
+        let setting = Setting::Pets(vec![name("finn")]);
+        assert!(with_setting("[app", &setting).is_err());
+        assert!(with_setting("app = 1", &setting).is_err());
+    }
+
+    #[test]
+    fn a_saved_switch_is_read_back() {
+        let text = "[behavior]\nwander = true # lively\n";
+        let text = with_setting(text, &Setting::Wander(false)).expect("the file is valid");
+        assert_eq!(text, "[behavior]\nwander = false # lively\n");
+        let text = with_setting(&text, &Setting::ClickToSummon(false)).expect("the file is valid");
+        let config = parse(&text).expect("the saved file is valid");
+        assert!(!config.wander && !config.click_to_summon);
     }
 
     /// The example file claims to show the defaults.
